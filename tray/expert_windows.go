@@ -115,7 +115,9 @@ func linkVerdictText(n int, code int32) string {
 	case winbridge.LinkCheckOK:
 		return fmt.Sprintf("Ссылка %d: звонок жив", n)
 	case winbridge.LinkCheckRequiresAuth:
-		return fmt.Sprintf("Ссылка %d: звонок требует входа в VK", n)
+		// С 2026-12-02 VK отвечает так на любую ссылку: проверка анонимная
+		// (proxy.CheckVKLink), а анонимно VK в звонки не пускает.
+		return fmt.Sprintf("Ссылка %d: VK требует вход в аккаунт — анонимно звонок не проверить", n)
 	case winbridge.LinkCheckUnavailable:
 		return fmt.Sprintf("Ссылка %d: звонок завершён или ссылка неверна", n)
 	case winbridge.LinkCheckCaptcha:

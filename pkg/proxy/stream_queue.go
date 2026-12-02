@@ -7,24 +7,28 @@ package proxy
 
 import "context"
 
-// The stream's two queues over TCP (Android 993dba30). In a byte stream a
-// WireGuard handshake or a keepalive waits behind every data packet queued
-// ahead of it, and under load that is hundreds: small packets — size is the
-// only sign of them, WireGuard has encrypted the rest — take a short queue of
-// their own that the writer serves first, in bursts bounded so that the data
-// still moves. Over UDP the priority queue is never used.
+// The stream's two queues (Android 993dba30, over UDP too since 8ffa3202). In a
+// byte stream a WireGuard handshake or a keepalive waits behind every data
+// packet queued ahead of it, and under load that is hundreds: small packets —
+// size is the only sign of them, WireGuard has encrypted the rest — take a short
+// queue of their own that the writer serves first, in bursts bounded so that the
+// data still moves. Over UDP the same backlog sits in the stream's channel.
 const (
-	tcpPriorityPacketSize = 128
-	tcpPriorityQueueSize  = 32
-	priorityBurstLimit    = 8
+	priorityPacketSize = 128
+	priorityQueueSize  = 32
+	priorityBurstLimit = 8
 )
 
 // enqueuePriority only transfers ownership on success. A nil/full priority
 // queue leaves the caller free to try another stream or the ordinary queue.
+//
+// It used to serve TCP sessions only. Bench of 2026-11-08 on LTE, UDP relays, one
+// upload running through the tunnel: a ping took 3.1 s, against 1.8 s with small
+// packets queued here and 1.7-1.8 s with no tunnel at all. A small packet skips
+// the backlog in its stream's channel; what it cannot skip is the modem's own
+// queue, which is also why shrinking SO_SNDBUF and the channel gained nothing
+// (2.9 s).
 func (s *stream) enqueuePriority(pkt []byte) bool {
-	if !s.overTCP.Load() {
-		return false
-	}
 	select {
 	case s.priority <- pkt:
 		return true
@@ -78,7 +82,7 @@ func (s *stream) drainOutbound() int {
 
 // outboundReader belongs to one session's TX goroutine. Prefer small packets
 // already queued, but admit ordinary data after a bounded priority burst. This
-// cannot overtake bytes that have already been written into the TCP socket.
+// cannot overtake bytes that have already been written into the socket.
 type outboundReader struct {
 	s           *stream
 	priorityRun int

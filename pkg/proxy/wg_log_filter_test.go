@@ -162,7 +162,7 @@ func TestWGLogFormatsExistInVendoredWireGuard(t *testing.T) {
 		t.Skip("wireguard-go module dir is empty")
 	}
 	var device strings.Builder
-	for _, name := range []string{"send.go", "receive.go", "uapi.go"} {
+	for _, name := range []string{"send.go", "receive.go", "uapi.go", "timers.go"} {
 		b, readErr := os.ReadFile(filepath.Join(dir, "device", name))
 		if readErr != nil {
 			t.Fatalf("read %s: %v", name, readErr)
@@ -174,6 +174,13 @@ func TestWGLogFormatsExistInVendoredWireGuard(t *testing.T) {
 			if !strings.Contains(device.String(), strconv.Quote(format)) {
 				t.Errorf("format %q no longer present in wireguard-go device/ — the thinner lets it through", format)
 			}
+		}
+	}
+	// The handshake lines the watch for a second device reads (peer_conflict.go):
+	// reworded upstream, the watch goes silent.
+	for _, format := range []string{wgFormatRetrySilence, wgFormatHandshakeTimeout, wgFormatHandshakeGiveUp, wgFormatResponse} {
+		if !strings.Contains(device.String(), strconv.Quote(format)) {
+			t.Errorf("format %q no longer present in wireguard-go device/ — the peer-conflict watch goes silent", format)
 		}
 	}
 }

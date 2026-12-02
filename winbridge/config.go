@@ -239,6 +239,24 @@ var AppVersion = "dev"
 // Пользователю нужно заново выполнить импорт токена.
 var ErrUnauthorized = errors.New("сессия устарела, выполните «Импорт токена...» заново")
 
+// ErrSubscriptionExpired — 401 с телом {"error": "subscription expired"}: сессия
+// жива, кончилась подписка. Отдельно от ErrUnauthorized: повторный импорт
+// токена тут не поможет, а совет сделать его уводил человека не туда. Бот
+// отвечает так и на /api/v1/config, и на /api/v1/init.
+var ErrSubscriptionExpired = errors.New("Подписка истекла. Продлите её в боте — после этого обновите конфиг.")
+
+// unauthorizedError разбирает тело ответа 401: истёкшая подписка — своя
+// ошибка, всё прочее — ErrUnauthorized.
+func unauthorizedError(body []byte) error {
+	var j struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &j) == nil && j.Error == "subscription expired" {
+		return ErrSubscriptionExpired
+	}
+	return ErrUnauthorized
+}
+
 // statusError — сервер ответил, и ответ не 2xx.
 type statusError struct {
 	code int
@@ -323,7 +341,7 @@ func apiGet(urlStr, accessToken string) ([]byte, error) {
 		resp.Body.Close()
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
-			return nil, ErrUnauthorized
+			return nil, unauthorizedError(body)
 		case http.StatusUpgradeRequired:
 			var j struct {
 				DownloadURL string `json:"download_url"`
@@ -340,37 +358,49 @@ func apiGet(urlStr, accessToken string) ([]byte, error) {
 	return nil, lastErr
 }
 
+// Fetched — то, что control plane отдаёт вместе с конфигом.
+type Fetched struct {
+	Config      []byte
+	AccessToken string
+	// SubscriptionExpiresAt — срок подписки, как его выдал сервер (RFC 3339,
+	// UTC; pkg/subscription); пусто, если сервер его не прислал.
+	SubscriptionExpiresAt string
+}
+
 // InitFromToken выполняет первичный импорт по одноразовому токену.
 // Возвращает конфиг и access_token для последующих вызовов FetchConfig.
-func InitFromToken(token string) (config []byte, accessToken string, err error) {
+func InitFromToken(token string) (*Fetched, error) {
 	body, err := apiGet(apiBaseURL+"/api/v1/init/"+token, "")
 	if err != nil {
-		return nil, "", initError(err)
+		return nil, initError(err)
 	}
 	var result struct {
 		AccessToken string `json:"access_token"`
 		Config      string `json:"config"`
+		Expires     string `json:"subscription_expires_at"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, "", fmt.Errorf("parse response: %w", err)
+		return nil, fmt.Errorf("parse response: %w", err)
 	}
 	if result.AccessToken == "" {
-		return nil, "", fmt.Errorf("сервер вернул пустой access_token")
+		return nil, fmt.Errorf("сервер вернул пустой access_token")
 	}
 	if result.Config == "" {
-		return nil, "", fmt.Errorf("сервер вернул пустой config")
+		return nil, fmt.Errorf("сервер вернул пустой config")
 	}
-	return []byte(strings.TrimSpace(result.Config)), result.AccessToken, nil
+	return &Fetched{Config: []byte(strings.TrimSpace(result.Config)), AccessToken: result.AccessToken,
+		SubscriptionExpiresAt: result.Expires}, nil
 }
 
 // FetchConfig обновляет конфиг по сохранённому access_token.
-func FetchConfig(accessToken string) ([]byte, error) {
+func FetchConfig(accessToken string) (*Fetched, error) {
 	body, err := apiGet(apiBaseURL+"/api/v1/config", accessToken)
 	if err != nil {
 		return nil, err
 	}
 	var result struct {
-		Config string `json:"config"`
+		Config  string `json:"config"`
+		Expires string `json:"subscription_expires_at"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
@@ -378,7 +408,8 @@ func FetchConfig(accessToken string) ([]byte, error) {
 	if result.Config == "" {
 		return nil, fmt.Errorf("сервер вернул пустой config")
 	}
-	return []byte(strings.TrimSpace(result.Config)), nil
+	return &Fetched{Config: []byte(strings.TrimSpace(result.Config)), AccessToken: accessToken,
+		SubscriptionExpiresAt: result.Expires}, nil
 }
 
 // ConfigHash — SHA-256 конфига в hex. По нему tray решает, изменился ли

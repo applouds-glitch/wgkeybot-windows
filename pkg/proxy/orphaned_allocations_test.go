@@ -38,6 +38,7 @@ func resetAllocationBook(t *testing.T) {
 		allocationBook.orphans = map[relayIdentity]int{}
 		allocationBook.markOf = map[relayIdentity]uint64{}
 		allocationBook.announced = map[relayIdentity]bool{}
+		allocationBook.seatSaid = map[relayIdentity]bool{}
 		allocationBook.releasedAt = map[relayIdentity]time.Time{}
 		allocationBook.succeeded = map[string]bool{}
 		allocationBook.Unlock()
@@ -333,11 +334,11 @@ func TestStreamAttemptOrderAppliesTheMarks(t *testing.T) {
 	head := assignRelays(orphanRelays, 0, now)[0]
 	loseOn("alice", head, orphanSteerAt-1, now)
 
-	if got := streamAttemptOrder("alice", orphanRelays, 0, now); got[0] != head {
+	if got := streamAttemptOrder("alice", orphanRelays, 0, WorkerGroupConfig{}, now); got[0] != head {
 		t.Fatalf("streamAttemptOrder = %v with %d ghosts on %s, want it kept first", got, orphanSteerAt-1, head)
 	}
 	loseOn("alice", head, 1, now)
-	got := streamAttemptOrder("alice", orphanRelays, 0, now)
+	got := streamAttemptOrder("alice", orphanRelays, 0, WorkerGroupConfig{}, now)
 	if got[0] == head || got[len(got)-1] != head {
 		t.Fatalf("streamAttemptOrder = %v with %d ghosts on %s, want it moved last", got, orphanSteerAt, head)
 	}
@@ -362,7 +363,7 @@ func TestCrowdedRelaysAreSteeredAroundAndTheRestSpread(t *testing.T) {
 
 	var heads []string
 	for id := 0; id < 8; id++ {
-		got := streamAttemptOrder("alice", addrs, id, now)
+		got := streamAttemptOrder("alice", addrs, id, WorkerGroupConfig{}, now)
 		heads = append(heads, got[0])
 		if tail := got[3:]; !slices.Contains(tail, b) || !slices.Contains(tail, c) || !slices.Contains(tail, d) {
 			t.Fatalf("stream %d: %v, want the crowded relays behind the rest", id, got)

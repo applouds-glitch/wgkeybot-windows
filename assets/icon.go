@@ -15,6 +15,7 @@ var (
 	disconnectedIcon = sync.OnceValue(func() []byte { return trayICO(disconnected, false) })
 	connectingIcon   = sync.OnceValue(func() []byte { return trayICO(connecting, false) })
 	connectingDim    = sync.OnceValue(func() []byte { return trayICO(connecting, true) })
+	troubledIcon     = sync.OnceValue(func() []byte { return trayICO(troubled, false) })
 )
 
 // IconConnected returns the bot with a mint check badge.
@@ -22,6 +23,10 @@ func IconConnected() []byte { return connectedIcon() }
 
 // IconDisconnected returns the bot with a gray minus badge.
 func IconDisconnected() []byte { return disconnectedIcon() }
+
+// IconTroubled returns the bot with a coral exclamation badge: connected, but
+// something needs a look.
+func IconTroubled() []byte { return troubledIcon() }
 
 // IconConnecting returns the bot with an amber progress badge.
 func IconConnecting() []byte { return connectingIcon() }

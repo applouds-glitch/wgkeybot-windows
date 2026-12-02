@@ -64,7 +64,7 @@ func TestAJudgeStoppedBeforeItReadsTheSessionsMovesNoneOfTheNextProxys(t *testin
 
 	liveSessions.Lock()
 	prior := liveSessions.byRelay
-	liveSessions.byRelay = map[string]map[*stream]struct{}{}
+	liveSessions.byRelay = map[string]map[*stream]*relayAttempt{}
 	var unlock sync.Once
 	release := func() { unlock.Do(liveSessions.Unlock) }
 	defer release()
@@ -89,7 +89,7 @@ func TestAJudgeStoppedBeforeItReadsTheSessionsMovesNoneOfTheNextProxys(t *testin
 	relays := []string{relay, "10.0.0.2:3478"}
 	s.relays.Store(&relays)
 	s.attempt.Store(h)
-	liveSessions.byRelay[relay] = map[*stream]struct{}{s: {}}
+	liveSessions.byRelay[relay] = map[*stream]*relayAttempt{s: s.attempt.Load()}
 	release()
 
 	select {

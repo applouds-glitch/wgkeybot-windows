@@ -141,11 +141,9 @@ func TestACaptchaOrASleepIsNoCaseOfRelaysCarryingNothing(t *testing.T) {
 	}
 	slept := beginStartEvidence()
 	slept.noteAllocated()
-	// Windows can give two immediate time.Now calls the same timestamp. Make
-	// the simulated freeze unambiguously later than this start.
-	time.Sleep(2 * time.Millisecond)
-	now := time.Now()
-	withReporterClock(t, &reporterClock{turn: now, froze: now, before: slept.began.Add(-time.Minute)})
+	// Stamped off the start, not read from the clock: Windows can give two
+	// time.Now calls, even milliseconds apart, the same timestamp.
+	withReporterClock(t, &reporterClock{turn: time.Now(), froze: slept.began.Add(time.Millisecond), before: slept.began.Add(-time.Minute)})
 	if slept.relaysCarriedNothing() {
 		t.Fatal("a start a sleep fell inside was taken for relays carrying nothing")
 	}

@@ -77,7 +77,13 @@ var relayRest = struct {
 	sync.Mutex
 	peer  string                   // the server of the running proxy
 	marks map[string]relayRestMark // relay+"→"+peer
-}{marks: map[string]relayRestMark{}}
+	// gen counts the rests begun, every relay's, every server's; restGen is
+	// the gen each relay's latest rest began at (relay+"→"+peer). For the loss
+	// judge's runs (relayJudge.forgetRested): unlike a mark, which goes once
+	// the relay is out of trouble, they stay.
+	gen     uint64
+	restGen map[string]uint64
+}{marks: map[string]relayRestMark{}, restGen: map[string]uint64{}}
 
 // setRelayRestPeer names the server the marks are read against from now on.
 func setRelayRestPeer(peer string) {
@@ -140,40 +146,88 @@ func noteRelayRestingFor(ctx context.Context, addr string, now time.Time) (time.
 		rest = min(2*m.rest, relayRestMax)
 	}
 	relayRest.marks[key] = relayRestMark{until: now.Add(rest), rest: rest}
+	relayRest.gen++
+	relayRest.restGen[key] = relayRest.gen
 	relayRest.Unlock()
 	saveRelayRest(now)
 	return rest, true
 }
 
+// relayRestGen is the count of rests begun so far: a moment to ask
+// relayRestedAfter about later, mark or no mark by then.
+func relayRestGen() uint64 {
+	relayRest.Lock()
+	defer relayRest.Unlock()
+	return relayRest.gen
+}
+
+// relayRestedAfter reports whether addr has begun a rest from the current
+// server's traffic since gen was read (relayRestGen).
+func relayRestedAfter(addr string, gen uint64) bool {
+	relayRest.Lock()
+	defer relayRest.Unlock()
+	return relayRest.restGen[relayRestKeyLocked(addr)] > gen
+}
+
 // runRelayLossJudge reads the downlink loss per relay every relayJudgeEvery for
-// the life of the proxy. A relay that loses alone rests and its sessions move
-// to the others (relay_judge.go); a relay whose downlink collapsed is logged
-// (relay_collapse.go).
-func runRelayLossJudge(ctx context.Context) {
-	downlinkRelayLoss.reset()
+// the life of the proxy. A relay that loses alone — two windows in a row, or
+// twenty packets over the minute (relay_judge.go) — rests and its sessions move
+// to the others; a relay whose downlink collapsed is logged
+// (relay_collapse.go). overTCP is the transport of its proxy: one per
+// generation on Windows, and the next generation's must not be read as this
+// one's.
+func runRelayLossJudge(ctx context.Context, overTCP bool) {
+	// The rests begun as the window being booked began, read before it opens:
+	// a run that begins in it is a run since then (judgeLossTurn).
+	windows := relayLossWindows{gen: relayRestGen()}
+	downlinkRelayLoss.resetFor(ctx)
 	noteLossyRelays(nil, time.Time{})
 	var judge relayJudge
+	var ledger relayLedger
+	var judgeClock relayJudgeClock
+	var returns relayReturns
 	var collapse relayCollapseJudge
 	collapseLogged := map[string]time.Time{}
 	tick := time.NewTicker(relayJudgeEvery)
 	defer tick.Stop()
 	for n := 0; ; n++ {
-		var now time.Time
 		select {
 		case <-ctx.Done():
 			return
-		case now = <-tick.C:
+		case <-tick.C:
 		}
-		samples, unplaced := downlinkRelayLoss.take(now)
+		// The wall clock, not the tick's value: a tick carries the time it was
+		// due, and the first one after a sleep was due before it — the take
+		// would leave the tail from before the sleep for the next window, and
+		// the return pass would date its sightings before the sleep (Fable
+		// review of the Windows port, 2026-11-19; relay_judge_sleep.go).
+		now := time.Now()
+		var unplaced int
+		var covered relayLossSpan
+		samples, samplesGen := windows.next(func() []relayLossSample {
+			var samples []relayLossSample
+			samples, unplaced, covered = downlinkRelayLoss.take(now)
+			return samples
+		}, relayRestGen)
 		streams := liveSessionCounts()
 		if len(samples) > 0 && (n%relayLossLogEvery == 0 || anyRelayLossAbove(samples, relayLossLogAbove)) {
-			turnLog("[RELAY LOSS] last %v: %s; %d lost on no relay in particular",
-				relayJudgeEvery, formatRelayLoss(samples, streams), unplaced)
+			// Over the time the numbers cover, which is not always the window
+			// (relayLoss.take).
+			span, over := relayLossLineSpan(covered)
+			turnLog("[RELAY LOSS] last %s: %s; %d lost on no relay in particular",
+				span, formatRelayLoss(samples, streams, over), unplaced)
 		}
 		// Before the verdicts: the sessions they move dial the relays losing in
 		// this same window last (relay_move.go).
 		noteLossyRelays(lossyRelays(samples), now)
-		restJudgedRelays(ctx, judge.step(samples), now)
+		verdicts, slept := judgeClock.turn(&judge, &ledger, samples, overTCP, samplesGen, relayRestedAfter, now)
+		restJudgedRelays(ctx, verdicts, now)
+		// After the verdicts: a session they move is not one to return (relay_return.go).
+		if set := activeStreams.Load(); set != nil {
+			returns.turn(ctx, now, slept, liveSessionList, func() bool { return pathSilence(*set, overTCP, now) > 0 })
+		} else if slept {
+			returns.sleptThrough()
+		}
 		for _, relay := range collapse.step(samples, streams, relayJudgeEvery) {
 			if now.Sub(collapseLogged[relay]) < relayCollapseLogEvery {
 				continue
@@ -181,18 +235,61 @@ func runRelayLossJudge(ctx context.Context) {
 			collapseLogged[relay] = now
 			s := sampleFor(samples, relay)
 			turnLog("[RELAY LOSS] %s looks collapsed: %.1f%% lost at %.0f packets/s per stream, %d windows running — logged only",
-				relay, 100*s.rate(), perStreamRate(s, streams[relay]), relayCollapseStrikes)
+				relay, 100*s.rate(), perStreamRate(s, streams[relay], relayJudgeEvery), relayCollapseStrikes)
 		}
 	}
 }
 
-// restJudgedRelays rests the relays of one window's verdicts and moves the
-// sessions off them. Every relay is rested before any session moves: a session
-// moves only if its link has another usable relay, and a relay judged in the
-// same window is none — rested one by one, the sessions on the first went to
-// the second, which was rested next, and redialed straight back onto a resting
-// relay (iOS review, 2026-10-11: two relays of one link judged against a third
-// of another link, or an extra relay).
+// relayLossWindows hands the loss judge its windows, each with the rests begun
+// as it began (relayRestGen). The count for the next window is read before the
+// take that opens it: read after, a rest begun in between — the window open,
+// booking traffic from before the rest — would count as before the window, and
+// a strike from that traffic outlive the rest (Codex, 2026-11-06). Read before,
+// a rest in the gap counts as after, and the window's run at worst starts over
+// once more than it needs to.
+type relayLossWindows struct {
+	gen uint64
+}
+
+func (w *relayLossWindows) next(take func() []relayLossSample, restGen func() uint64) (samples []relayLossSample, began uint64) {
+	began = w.gen
+	w.gen = restGen()
+	return take(), began
+}
+
+// judgeLossTurn weighs one window by both loss judges and returns their
+// verdicts. A relay rested starts its counts over in both: by either judge in
+// this turn — the ledger forgot its windows, and the windows' judge kept a
+// strike through the rest the ledger gave, so that one bad window half an hour
+// later came out as two running and a rest doubled for a relapse (audit,
+// 2026-11-06) — or by anything else since its run began, the deaf judge
+// included (restedAfter, relayRestedAfter). A run begins with the window it was
+// first counted in, and that window began at samplesGen — the rests begun as it
+// did: a rest that began while it was being booked is after the run's first
+// window began, and the loss before the rest no window running after it
+// (Codex, 2026-11-06). By the count of rests begun, not by the mark: a judge
+// that did not tick through a rest — the process frozen — found the mark gone
+// and the strike standing (Codex, the same day).
+func judgeLossTurn(judge *relayJudge, ledger *relayLedger, samples []relayLossSample, overTCP bool, samplesGen uint64, restedAfter func(string, uint64) bool) []relayVerdict {
+	judge.forgetRested(restedAfter)
+	verdicts := judge.step(samples)
+	judge.noteRuns(samplesGen)
+	verdicts = append(verdicts, ledger.step(samples, overTCP)...)
+	for _, v := range verdicts {
+		ledger.forget(v.relay)
+		judge.forget(v.relay)
+	}
+	return verdicts
+}
+
+// restJudgedRelays rests the relays of one turn's verdicts — the windows' and
+// the ledger's (relay_judge.go) — and moves the sessions off them. Every relay
+// is rested before any session moves: a session moves only if its link has
+// another usable relay, and a relay judged in the same window is none — rested
+// one by one, the sessions on the first went to the second, which was rested
+// next, and redialed straight back onto a resting relay (iOS review,
+// 2026-10-11: two relays of one link judged against a third of another link, or
+// an extra relay).
 func restJudgedRelays(ctx context.Context, verdicts []relayVerdict, now time.Time) {
 	if ctx.Err() != nil {
 		return // the proxy has stopped: its verdicts with it
@@ -218,8 +315,8 @@ func restJudgedRelays(ctx context.Context, verdicts []relayVerdict, now time.Tim
 	load := liveRelayLoad()
 	for _, r := range resting {
 		out := recycleRelaySessions(ctx, r.relay, now, load)
-		turnLog("[RELAY LOSS] %s lost %.1f%% of the downlink against %.1f%% through the best relay, %d windows running — resting it for %v, %d session(s) moved off, %d left on it with no other relay of their link to go to%s",
-			r.relay, 100*r.rate, 100*r.best, relayJudgeStrikes, r.rest, out.moved, out.stayed, out.note())
+		turnLog("[RELAY LOSS] %s lost %.1f%% of the downlink against %.1f%% %s — resting it for %v, %d session(s) moved off, %d left on it with no other relay of their link to go to%s",
+			r.relay, 100*r.rate, 100*r.best, r.evidence, r.rest, out.moved, out.stayed, out.note())
 	}
 }
 
@@ -233,12 +330,29 @@ func sampleFor(samples []relayLossSample, relay string) relayLossSample {
 }
 
 // perStreamRate is the packets per second each stream on the relay delivered
-// in one window.
-func perStreamRate(s relayLossSample, streams int) float64 {
-	if streams <= 0 {
+// over the time the sample covers.
+func perStreamRate(s relayLossSample, streams int, over time.Duration) float64 {
+	if streams <= 0 || over <= 0 {
 		return 0
 	}
-	return float64(s.rx) / relayJudgeEvery.Seconds() / float64(streams)
+	return float64(s.rx) / over.Seconds() / float64(streams)
+}
+
+// relayLossLagWorthSaying is how far behind the take a loss line's numbers have
+// to end for the line to say so. Under a second or so is the horizon at speed —
+// 1024 packets are 0.7 s of a 16 Mbit/s download — and the window is still the
+// last ten seconds to anyone reading it.
+const relayLossLagWorthSaying = 2 * time.Second
+
+// relayLossLineSpan words the time a loss line's numbers cover, after "last",
+// and returns it for the rates: to the second — the judge's ticks do not land
+// on one — and a second at the least.
+func relayLossLineSpan(span relayLossSpan) (string, time.Duration) {
+	over := max(span.over.Round(time.Second), time.Second)
+	if span.ago < relayLossLagWorthSaying {
+		return over.String(), over
+	}
+	return fmt.Sprintf("%v (ending %v ago)", over, span.ago.Round(time.Second)), over
 }
 
 func anyRelayLossAbove(samples []relayLossSample, limit float64) bool {
@@ -250,13 +364,30 @@ func anyRelayLossAbove(samples []relayLossSample, limit float64) bool {
 	return false
 }
 
-func formatRelayLoss(samples []relayLossSample, streams map[string]int) string {
+func formatRelayLoss(samples []relayLossSample, streams map[string]int, over time.Duration) string {
 	parts := make([]string, 0, len(samples))
 	for _, s := range samples {
-		parts = append(parts, fmt.Sprintf("%s %.1f%% of %d (%d streams, %.0f/s each)",
-			s.relay, 100*s.rate(), s.rx+s.lost, streams[s.relay], perStreamRate(s, streams[s.relay])))
+		parts = append(parts, fmt.Sprintf("%s %.1f%% of %d (%d streams, %.0f/s each%s)",
+			s.relay, 100*s.rate(), s.rx+s.lost, streams[s.relay], perStreamRate(s, streams[s.relay], over), relayLossHolesNote(s)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// relayLossHolesNote: in how many gaps a relay's lost packets came, at the end of
+// its part of the [RELAY LOSS] line. The judges' chance bound takes each lost
+// packet for an event of its own, and the book charges a relay with a whole gap
+// at once — up to seven packets (placeGapLocked). The average length of a gap
+// under load says whether that bound holds (Android audit, 2026-11-10: equal
+// relays losing in runs of about two drew false rests in simulation). Inside
+// the brackets, so that the benches' "% of N" patterns read the line as before.
+//
+// Windows: always. Android prints it in debug builds only (wgdebug); here the
+// journal is written only with --debug, so every journal is a debug one.
+func relayLossHolesNote(s relayLossSample) string {
+	if s.lost == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", lost in %d holes", s.holes)
 }
 
 // recycleRelaySessions moves the sessions now running on addr whose link has
@@ -312,8 +443,8 @@ func recycleRelaySessions(ctx context.Context, addr string, now time.Time, load 
 	var attempts []*relayAttempt
 	for _, s := range sessions {
 		if s.relays != nil && hasOtherUsableRelay(*s.relays, addr, now) {
-			head := moveHead(*s.relays, addr, s.stream.id, s.user, lossy, load, now)
-			s.stream.move.Store(&relayMove{lossy: lossy, head: head, at: now})
+			head, full := moveHead(*s.relays, addr, s.stream.id, s.user, lossy, reserveRelays(*s.relays, configuredExtraRelays()), load, now)
+			s.stream.giveMove(&relayMove{lossy: lossy, head: head, user: s.user, full: full, at: now})
 			out.heads = append(out.heads, movedHead{id: s.stream.id, relay: head})
 			attempts = append(attempts, s.attempt)
 		} else {

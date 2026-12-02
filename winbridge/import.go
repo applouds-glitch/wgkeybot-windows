@@ -24,30 +24,31 @@ var (
 )
 
 // PrepareImport разбирает то, что вставили в диалог импорта, и возвращает конфиг
-// с access_token. Всё проверяется до сохранения: неудачный импорт не должен
-// заменить рабочий конфиг.
-func PrepareImport(raw string) (config []byte, accessToken string, err error) {
+// с access_token и сроком подписки. Всё проверяется до сохранения: неудачный
+// импорт не должен заменить рабочий конфиг.
+func PrepareImport(raw string) (*Fetched, error) {
 	input, err := connlink.Parse(raw)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if input.Embedded != nil {
 		// Как у InitFromToken и FetchConfig: хеш того же конфига с сервера совпадёт,
 		// и первое обновление не будет рвать туннель ради него же.
-		config = []byte(strings.TrimSpace(input.Embedded.Config))
+		config := []byte(strings.TrimSpace(input.Embedded.Config))
 		if !configUsable(config) {
-			return nil, "", &connlink.Error{Reason: connlink.FailInvalidConfig}
+			return nil, &connlink.Error{Reason: connlink.FailInvalidConfig}
 		}
-		return config, input.Embedded.AccessToken, nil
+		return &Fetched{Config: config, AccessToken: input.Embedded.AccessToken,
+			SubscriptionExpiresAt: input.Embedded.SubscriptionExpiresAt}, nil
 	}
-	config, accessToken, err = InitFromToken(input.Token)
+	fetched, err := InitFromToken(input.Token)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if !configUsable(config) {
-		return nil, "", errServerBadConfig
+	if !configUsable(fetched.Config) {
+		return nil, errServerBadConfig
 	}
-	return config, accessToken, nil
+	return fetched, nil
 }
 
 // initError переводит отказ /api/v1/init на язык того, что с ним делать.
@@ -55,7 +56,7 @@ func initError(err error) error {
 	var status *statusError
 	var transport *url.Error
 	switch {
-	case errors.Is(err, ErrUnauthorized):
+	case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrSubscriptionExpired):
 		return errTokenRefused
 	case errors.As(err, &status) && status.code == http.StatusNotFound:
 		return errTokenNotFound

@@ -72,7 +72,7 @@ type stream struct {
 
 	id       int
 	in       chan []byte
-	priority chan []byte // bounded small-packet queue, used on TCP sessions (stream_queue.go)
+	priority chan []byte // bounded small-packet queue (stream_queue.go)
 	out      net.PacketConn
 
 	peer   atomic.Pointer[net.Addr]
@@ -106,6 +106,11 @@ type stream struct {
 	// rested relay to tell where the credential has room (relay_move.go). Set
 	// and cleared by runWorker.
 	user atomic.Pointer[string]
+	// credGroup is the group whose credential slot the stream's worker fetches
+	// from (fetchCreds), for the return to the extras to tell whether the
+	// stream's redial would be served from that slot (relay_return.go). A
+	// stream's group never changes; set by runWorker.
+	credGroup atomic.Int32
 	// flowFails is the stream's run of handshakes failed on one relay others
 	// were hearing (relay_heard_by_others.go); from flowFailsBeforeAvoid on it
 	// dials that relay last.
@@ -117,7 +122,14 @@ type stream struct {
 	// move is set when the stream's session is moved off a rested relay: the
 	// relay its next attempt dials first and the relays losing downlink at the
 	// time, which it dials last (relay_move.go).
+	// Written under moveMu only (giveMove, takeMove, offerMove), read freely.
 	move atomic.Pointer[relayMove]
+	// tookMove is the last move an attempt of the stream took, and that
+	// attempt: whose session is the outcome of a return (relay_return.go).
+	tookMove atomic.Pointer[takenMove]
+	// moveMu makes a move's handover one step: given, or taken and booked as
+	// taken — never seen gone and not yet taken (Codex, 2026-11-07).
+	moveMu sync.Mutex
 
 	// wrapKey is an optional 32-byte ChaCha20 key for WRAP obfuscation.
 	// When non-nil, raw UDP packets to/from the TURN relay are encrypted with
@@ -229,6 +241,11 @@ type deadStreamError struct {
 	// periodic detector's; listened is what it listened through.
 	probe    bool
 	listened time.Duration
+	// underLoad: the verdict of the probe under load (under_load_probe.go);
+	// listened is then the witnessed listening it took. Graded as the
+	// detector's is — it is not `probe`, the finding of a socket the relay may
+	// no longer know (sessionOutOfReach).
+	underLoad bool
 	// froze: a host freeze (a sleep) fell inside the silence — the liveness
 	// clock was reset for one after the relay was last heard (relay_deaf.go).
 	froze bool
@@ -237,6 +254,10 @@ type deadStreamError struct {
 func (e *deadStreamError) Error() string {
 	if e.probe {
 		return fmt.Sprintf("dead-stream: no echo to the post-wake probe in %v of listening (relay silent for %v)",
+			e.listened.Round(time.Second), e.silent.Round(time.Second))
+	}
+	if e.underLoad {
+		return fmt.Sprintf("dead-stream: no answer to the probe under load in %v of listening (relay silent for %v)",
 			e.listened.Round(time.Second), e.silent.Round(time.Second))
 	}
 	return fmt.Sprintf("dead-stream: no RX for %v", e.silent.Round(time.Second))
@@ -254,9 +275,14 @@ func (e *deadStreamError) Error() string {
 // relay is then asked whether the stream survived the freeze at all (the
 // post-wake probe, wake_probe.go).
 //
-// probe writes one sequenced ping (stunProbe) for that probe; nil disables it,
-// and the loop is then the periodic detector alone. Returns when ctx is
-// cancelled, the dead-stream detector fires or the probe finds the relay gone.
+// A UDP stream the judge of silence under load has found silent is asked as
+// well, a ping a second, and ended after thirty seconds of listening while
+// other streams hear their relays rather than at deadStreamTimeout (the probe
+// under load, under_load_probe.go).
+//
+// probe writes one sequenced ping (stunProbe) for those probes; nil disables
+// them, and the loop is then the periodic detector alone. Returns when ctx is
+// cancelled, the dead-stream detector fires or a probe finds the relay gone.
 func (s *stream) runKeepalive(ctx context.Context, activity *streamActivity, reportErr func(error), send func(tick int) error, probe func(seq uint64) error) {
 	var retryAt time.Time
 	// echoAt is when the keepalive sent at echoFor goes out again unless
@@ -329,7 +355,7 @@ func (s *stream) runKeepalive(ctx context.Context, activity *streamActivity, rep
 		// anything else that comes only past it serves it first (below).
 		gridAt := nextKeepaliveGrid(start, activity.phase)
 		before := time.Now()
-		woke, ok := keepaliveWait(ctx, deadline, wakeCh)
+		woke, poked, ok := keepaliveWait(ctx, deadline, wakeCh, activity.underLoad)
 		if !ok {
 			return
 		}
@@ -375,8 +401,58 @@ func (s *stream) runKeepalive(ctx context.Context, activity *streamActivity, rep
 			}
 			continue
 		}
-		if woke {
+		// A wake or a poke that ended the wait at or past the grid point it was
+		// armed against, the timer having fired with it, serves that grid point
+		// before anything else gets the turn: left to the next turn, the grid is
+		// counted again from now and the next point is a whole interval away —
+		// the same miss as the late repeat below (codex review of the iOS port,
+		// 2026-11-13). The wake is served at the top of the next turn all the
+		// same, its epoch still unserved; a poke whose probe is due runs it now
+		// (the probe keeps the grid itself).
+		gridDue := !now.Before(gridAt)
+		if woke && !gridDue {
 			continue // a wake ended the wait early; the top of the loop serves it
+		}
+		if poked && probe != nil && s.underLoadProbeDue(activity) {
+			// The judge of silence under load has just found this stream
+			// silent: ask the relay now, a ping a second, instead of sitting out
+			// deadStreamTimeout with a stream that carries nothing
+			// (under_load_probe.go). Whatever the probe ends in short of the
+			// stream's end, the turn goes back to the top: a repeat pending
+			// from before it is void — the probe has asked many times over —
+			// and the detector's deadline is where it was.
+			end, listened, err := s.runUnderLoadProbe(ctx, activity, &probeSeq, probe, func() error {
+				err := send(tick)
+				tick++
+				return err
+			})
+			switch {
+			case err != nil:
+				if ctx.Err() != nil {
+					return
+				}
+				turnLog("[STREAM %d] probe under load given up on send errors: %v", s.id, err)
+				retryAt = time.Now().Add(keepaliveSendRetry)
+			case end == underLoadEndDead:
+				reportErr(&deadStreamError{silent: activity.heardAge(time.Now()), underLoad: true, listened: listened,
+					froze: activity.frozeSinceHeard()})
+				return
+			case end == underLoadEndThawed:
+				// As at any thaw (above): the clock is stale through no fault of
+				// the path, and the relay is asked whether the stream survived.
+				now = time.Now()
+				activity.resetLiveness(now)
+				if !runProbe(now, "thaw") {
+					return
+				}
+			}
+			echoAt = time.Time{}
+			continue
+		}
+		if poked && !gridDue {
+			// A token with no probe due — a verdict lifted since, a TCP stream
+			// (the probe is UDP's) — and nothing else due yet: wait again.
+			continue
 		}
 
 		if rxAge >= deadStreamTimeout {
@@ -732,7 +808,7 @@ func (s *stream) runNoDTLS(ctx context.Context, relayConn net.PacketConn, peer *
 				if a == nil {
 					continue
 				}
-				downlinkRelayLoss.observe(plain[:m], relayAddr, time.Now())
+				observeDownlink(s.ctx, plain[:m], relayAddr, time.Now())
 				if _, err := s.out.WriteTo(plain[:m], *a); err != nil {
 					noDtlsRxErrorCount.Add(1)
 					reportErr(fmt.Errorf("TUN write: %w", err))
@@ -758,7 +834,7 @@ func (s *stream) runNoDTLS(ctx context.Context, relayConn net.PacketConn, peer *
 				if a == nil {
 					continue
 				}
-				downlinkRelayLoss.observe(wire[:n], relayAddr, time.Now())
+				observeDownlink(s.ctx, wire[:n], relayAddr, time.Now())
 				if _, err := s.out.WriteTo(wire[:n], *a); err != nil {
 					noDtlsRxErrorCount.Add(1)
 					reportErr(fmt.Errorf("TUN write: %w", err))
@@ -1241,7 +1317,7 @@ func (s *stream) runDTLS(ctx context.Context, relayConn net.PacketConn, peer *ne
 				continue
 			}
 			if a := s.peer.Load(); a != nil {
-				downlinkRelayLoss.observe(buf[:n], relayAddr, time.Now())
+				observeDownlink(s.ctx, buf[:n], relayAddr, time.Now())
 				if _, err := s.out.WriteTo(buf[:n], *a); err != nil {
 					dtlsRxErrorCount.Add(1)
 					reportErr(fmt.Errorf("TUN write: %w", err))
@@ -1427,7 +1503,7 @@ func (s *stream) runSRTP(ctx context.Context, relayConn net.PacketConn, peer *ne
 				continue
 			}
 			if a := s.peer.Load(); a != nil {
-				downlinkRelayLoss.observe(buf[:n], relayAddr, time.Now())
+				observeDownlink(s.ctx, buf[:n], relayAddr, time.Now())
 				if _, err := s.out.WriteTo(buf[:n], *a); err != nil {
 					dtlsRxErrorCount.Add(1)
 					reportErr(fmt.Errorf("TUN write: %w", err))
@@ -1562,6 +1638,9 @@ type StartProxyParams struct {
 	WatchdogTimeout int      // seconds
 	WrapKey         string   // base64 или "" чтобы отключить WRAP
 	SystemDNS       []string // системные DNS-резолверы (опционально)
+	// VKAccount — Cookie-заголовок сессии VK, под которой этот старт берёт
+	// креды, когда VK не пускает анонимно (vk_account.go); "" без входа.
+	VKAccount string
 }
 
 // StartProxy запускает TURN-прокси. Возвращает 0 при первом готовом стриме,
@@ -1570,6 +1649,8 @@ type StartProxyParams struct {
 // -5 при таймауте без кредов и без единого байта от VK (startVKUnreachable).
 // -6 при таймауте, когда креды были и релеи выдали аллокации, но ни один поток
 // не провёл через релей ни одного круга (startRelaysCarryNothing).
+// -7, когда VK больше не принимает сессию аккаунта VK (startVKAccountRejected),
+// -8, когда аккаунт удалён, заблокирован или заморожен (startVKAccountBanned).
 func StartProxy(p StartProxyParams) int32 {
 	parent := p.Parent
 	if parent == nil {
@@ -1589,7 +1670,7 @@ func StartProxy(p StartProxyParams) int32 {
 		turnLog("[PROXY] ExtraRelays: skipping %v — not an IP address with an optional port", badRelays)
 	}
 	if len(extraRelays) > 0 {
-		turnLog("[PROXY] Extra relays on top of each link's own: %v", extraRelays)
+		turnLog("[PROXY] Extra relays carry the streams, each link's own are the reserve behind them: %v", extraRelays)
 	}
 
 	// ── WRAP key parsing ──────────────────────────────────────────────────────
@@ -1633,6 +1714,15 @@ func StartProxy(p StartProxyParams) int32 {
 	// one's: not before the claim above, or a start cancelled before it began
 	// would reset the running one's — its streams' path proofs among it.
 	networkGeneration := beginNetworkPathGeneration()
+	// The extras the moves read (relay_rest.go) are this proxy's.
+	setExtraRelaysConfigured(extraRelays)
+	// And the VK session its fetches go out under when VK refuses anonymous
+	// joins (vk_account.go) — every start, so a sign-in or a sign-out applies
+	// from the next.
+	setVKAccountCookie(p.VKAccount)
+	// The credentials the slots hold serve only the sign-in they were fetched
+	// under: a sign-out, or a sign-in as another session, drops them.
+	dropCredsOfAnotherSignIn(vkAccountKey(vkAccountCookieHeader()))
 	if !p.KeepDNSCache {
 		clearTransientState() // flush DNS + HTTP without clearing credential caches
 	}
@@ -1747,6 +1837,8 @@ func StartProxy(p StartProxyParams) int32 {
 	turnLog("[PROXY] Pre-fetching credentials for %d group(s)...", len(links))
 	var prefetchWg sync.WaitGroup
 	var callRequiresAuth int32
+	var accountRejected int32 // set to 1 if VK refused the signed-in account (vk_account.go)
+	var accountBanned int32   // set to 1 if VK says that account is deleted or banned
 	var prefetchOk int32      // set to 1 if any group succeeds
 	var callUnavailable int32 // set to 1 if any group's call is dead/deleted/invalid link
 	for i, lk := range links {
@@ -1756,7 +1848,13 @@ func StartProxy(p StartProxyParams) int32 {
 			_, _, _, prefetchErr := fetchCreds(ctx, link, groupID)
 			if prefetchErr != nil {
 				if ctx.Err() == nil {
-					if strings.Contains(prefetchErr.Error(), "CALL_REQUIRES_AUTH") {
+					if errors.Is(prefetchErr, errVKAccountBanned) {
+						atomic.StoreInt32(&accountBanned, 1)
+						turnLog("[PROXY] Pre-fetch group %d: VK says the signed-in account is deleted or banned — aborting", groupID)
+					} else if errors.Is(prefetchErr, errVKAccountRejected) {
+						atomic.StoreInt32(&accountRejected, 1)
+						turnLog("[PROXY] Pre-fetch group %d: VK no longer accepts the signed-in account — aborting", groupID)
+					} else if strings.Contains(prefetchErr.Error(), "CALL_REQUIRES_AUTH") {
 						atomic.StoreInt32(&callRequiresAuth, 1)
 						turnLog("[PROXY] Pre-fetch group %d: CALL_REQUIRES_AUTH — aborting", groupID)
 					} else if strings.Contains(prefetchErr.Error(), "CALL_UNAVAILABLE") {
@@ -1778,6 +1876,17 @@ func StartProxy(p StartProxyParams) int32 {
 		// already, and this one claims nothing of it (runningProxyMu).
 		turnLog("[PROXY] Startup cancelled during the pre-fetch")
 		return -1
+	}
+	// A refusal of the signed-in VK account before CALL_REQUIRES_AUTH, which
+	// it carries too: the tray needs not just a sign-in but a new one (-7) or
+	// one to another account (-8).
+	if atomic.LoadInt32(&accountBanned) == 1 {
+		cancel()
+		return startVKAccountBanned
+	}
+	if atomic.LoadInt32(&accountRejected) == 1 {
+		cancel()
+		return startVKAccountRejected
 	}
 	if atomic.LoadInt32(&callRequiresAuth) == 1 {
 		cancel()

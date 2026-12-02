@@ -26,8 +26,10 @@ import (
 // liveSessions books the streams running a session on each relay.
 var liveSessions = struct {
 	sync.Mutex
-	byRelay map[string]map[*stream]struct{}
-}{byRelay: map[string]map[*stream]struct{}{}}
+	// byRelay is the streams with a session on each relay, and the attempt
+	// the session came up in (relay_return.go: whose session it is).
+	byRelay map[string]map[*stream]*relayAttempt
+}{byRelay: map[string]map[*stream]*relayAttempt{}}
 
 // trackLiveSession books s as running a session on addr until the returned func
 // is called.
@@ -35,10 +37,10 @@ func trackLiveSession(addr string, s *stream) func() {
 	liveSessions.Lock()
 	set := liveSessions.byRelay[addr]
 	if set == nil {
-		set = map[*stream]struct{}{}
+		set = map[*stream]*relayAttempt{}
 		liveSessions.byRelay[addr] = set
 	}
-	set[s] = struct{}{}
+	set[s] = s.attempt.Load()
 	liveSessions.Unlock()
 
 	return func() {
@@ -69,11 +71,18 @@ type relayAttempt struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	moved  atomic.Bool
+	// seq is the attempt's place in the order the attempts began, every
+	// stream's: a return's outcome is a session of the attempt that took its
+	// move or of one begun after it (relay_return.go).
+	seq uint64
 }
+
+// relayAttemptSeq numbers the attempts as they begin (relayAttempt.seq).
+var relayAttemptSeq atomic.Uint64
 
 func beginRelayAttempt(parent context.Context) *relayAttempt {
 	ctx, cancel := context.WithCancel(parent)
-	return &relayAttempt{ctx: ctx, cancel: cancel}
+	return &relayAttempt{ctx: ctx, cancel: cancel, seq: relayAttemptSeq.Add(1)}
 }
 
 // recycleAttempt ends the attempt so that its worker reconnects at once and

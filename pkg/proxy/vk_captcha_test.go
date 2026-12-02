@@ -1,9 +1,14 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/url"
 	"strings"
 	"testing"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 // One session must speak about exactly one VK family: the form's `domain`, the
@@ -178,5 +183,36 @@ func TestCaptchaCursorStaysOnThePage(t *testing.T) {
 		}
 		check("checkbox", generateHumanCursor(vp), vp)
 		check("slider", generateSliderCursor(1+i%5, 5, vp), vp)
+	}
+}
+
+// The redirect URI carries the captcha session_token, and both ways the fetch
+// can fail before an answer quote the whole URI: the client returns a network
+// failure as a url.Error, and so does the parser for a URI it rejects. The
+// error is logged ("[Captcha] attempt 1/1 failed"), so the URI is cut and the
+// cause kept (Android 235881b1).
+func TestCaptchaBootstrapErrorOmitsSessionToken(t *testing.T) {
+	const token = "SECRETSESSIONTOKENxxxxxxxxxxxxxxxxxxxxxxx"
+	client := scriptedHTTPClient{do: func(r *fhttp.Request) (*fhttp.Response, error) {
+		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: errors.New("i/o timeout")}
+	}}
+	for _, tc := range []struct {
+		name, uri, cause string
+	}{
+		{"request fails", "https://id.vk.ru/captcha?domain=vk.ru&session_token=" + token, "i/o timeout"},
+		{"URI does not parse", "https://id.vk.ru/captcha?session_token=" + token + "\x7f", "invalid control character"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := fetchCaptchaBootstrap(context.Background(), tc.uri, client, Profile{})
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if strings.Contains(err.Error(), "SECRETSESSIONTOKEN") || strings.Contains(err.Error(), "id.vk.ru") {
+				t.Fatalf("redirect URI leaked: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("cause lost: %v", err)
+			}
+		})
 	}
 }

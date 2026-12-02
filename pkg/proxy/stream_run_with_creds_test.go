@@ -135,3 +135,10 @@ func TestFreezeResetDoesNotShortenTheSilence(t *testing.T) {
 		t.Fatalf("a session that heard nothing in five minutes read as %v", got)
 	}
 }
+
+func shortDeadStream(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := deadStreamTimeout
+	deadStreamTimeout = d
+	t.Cleanup(func() { deadStreamTimeout = prev })
+}

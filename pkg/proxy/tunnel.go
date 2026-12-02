@@ -24,7 +24,10 @@ const (
 	ReadyStatusError           ReadyStatus = -1
 	ReadyStatusOK              ReadyStatus = 0
 	ReadyStatusCaptchaRequired ReadyStatus = 1
-	ReadyStatusAuthRequired    ReadyStatus = 2
+	// ReadyStatusAuthRequired — VK не пускает в звонок без аккаунта VK
+	// (960/9005; анонимно — ни в один звонок с 2026-12-02), а входа в VK у
+	// старта нет. Terminal: пользователь должен войти в VK (vk_account.go).
+	ReadyStatusAuthRequired ReadyStatus = 2
 	// ReadyStatusCallUnavailable — VK-звонок завершён/удалён или ссылка
 	// недействительна. Terminal: ни captcha, ни ретраи не помогут — нужна
 	// новая ссылка (новый конфиг).
@@ -43,6 +46,14 @@ const (
 	// так выглядит сеть, где поможет TCP до релеев; так же — и сервер, который не
 	// отвечает. Не терминальный.
 	ReadyStatusRelaysCarryNothing ReadyStatus = 6
+	// ReadyStatusVKAccountRejected — VK больше не принимает сессию аккаунта VK,
+	// в который вошёл пользователь (вышел из VK в другом месте, сменил пароль,
+	// куки истекли — startVKAccountRejected). Terminal: нужен новый вход.
+	ReadyStatusVKAccountRejected ReadyStatus = 7
+	// ReadyStatusVKAccountBanned — VK говорит, что аккаунт удалён, заблокирован
+	// или заморожен (error 18, startVKAccountBanned). Terminal: нужен вход в
+	// другой аккаунт.
+	ReadyStatusVKAccountBanned ReadyStatus = 8
 )
 
 // Config — параметры TURN-прокси + WireGuard для Windows-клиента.
@@ -73,6 +84,12 @@ type Config struct {
 
 	// DNS и fallback
 	SystemDNS []string `json:"system_dns,omitempty"`
+
+	// VKAccount — Cookie-заголовок сессии VK, в которую пользователь вошёл в
+	// трее («remixsid=…; p=…», vk_account.go), "" без входа. С 2026-12-02 VK не
+	// пускает в звонки анонимно, и креды TURN берутся от имени аккаунта. Не
+	// сериализуется и не логируется: это ключ от аккаунта VK пользователя.
+	VKAccount string `json:"-"`
 }
 
 // WireGuardConfig — параметры для wgTurnOn / IpcSet.
@@ -122,6 +139,11 @@ type Tunnel struct {
 	tunDev      tun.Device
 	wgKeepalive *wireGuardKeepaliveSender
 	stopOnce    sync.Once
+
+	// conflict — наблюдатель за вторым устройством на том же конфиге
+	// (peer_conflict.go): живёт с WireGuard-устройством, переживает
+	// перезапуски транспорта. nil до startDevice.
+	conflict *peerConflict
 }
 
 // NewTunnel создаёт Tunnel из Config. Не делает сетевых вызовов.
@@ -217,6 +239,7 @@ func (t *Tunnel) startGeneration(keepDNS bool) *bootState {
 			Parent:          ctx,
 			OnListen:        t.publishListenAddr,
 			KeepDNSCache:    keepDNS,
+			VKAccount:       cfg.VKAccount,
 		})
 		close(b.ready)
 	}()
@@ -278,6 +301,9 @@ func (t *Tunnel) restartTransportLocked(dropCredentials bool) error {
 	if t.stopped {
 		return errors.New("tunnel is stopped")
 	}
+	// Повтор рукопожатия, отвеченный, как только поднимется новый транспорт, —
+	// наш обрыв, не второе устройство (peer_conflict.go).
+	t.excusePeerConflict()
 	t.mu.RLock()
 	prev := t.boot
 	t.mu.RUnlock()
@@ -390,6 +416,10 @@ func (b *bootState) status() ReadyStatus {
 		return ReadyStatusVKUnreachable
 	case startRelaysCarryNothing:
 		return ReadyStatusRelaysCarryNothing
+	case startVKAccountRejected:
+		return ReadyStatusVKAccountRejected
+	case startVKAccountBanned:
+		return ReadyStatusVKAccountBanned
 	default:
 		return ReadyStatusError
 	}
@@ -464,13 +494,21 @@ func (t *Tunnel) startDevice(tunDev tun.Device, uapiConfig string) error {
 		func(msg string) { turnLog("[WG] %s", msg) },
 		func(msg string) { turnLog("[WG-ERR] %s", msg) },
 	)
+	// До создания device, чтобы прочитать и первые строки рукопожатия.
+	thinned.watch = newPeerConflict(turnLog)
 	logger := &device.Logger{Verbosef: thinned.Verbosef, Errorf: thinned.Errorf}
 	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(uapiConfig); err != nil {
 		dev.Close()
 		return fmt.Errorf("IpcSet: %w", err)
 	}
+	// Before the device sends anything: the first initiation goes out on Up,
+	// and the uplink read loop may read it at once. The watch must see its
+	// index to know the first session's packets for ours (peer_conflict.go;
+	// Android 235881b1).
+	setActivePeerConflict(thinned.watch)
 	if err := dev.Up(); err != nil {
+		clearActivePeerConflict(thinned.watch)
 		dev.Close()
 		return fmt.Errorf("device.Up: %w", err)
 	}
@@ -484,6 +522,7 @@ func (t *Tunnel) startDevice(tunDev tun.Device, uapiConfig string) error {
 	t.device = dev
 	t.tunDev = tunDev
 	t.wgKeepalive = sender
+	t.conflict = thinned.watch
 	t.mu.Unlock()
 	return nil
 }
@@ -519,6 +558,7 @@ func (t *Tunnel) Stop() {
 		b := t.boot
 		dev := t.device
 		sender := t.wgKeepalive
+		clearActivePeerConflict(t.conflict)
 		t.device = nil
 		t.wgKeepalive = nil
 		t.mu.Unlock()
@@ -586,7 +626,28 @@ func (t *Tunnel) OnNetworkChange() { NotifyNetworkChange() }
 // вызова, его не обслуживает (newWakeWatch).
 func (t *Tunnel) Wake(why string) {
 	turnLog("[PROXY] host wake (%s) — the streams ask their relays", why)
+	t.excusePeerConflict()
 	broadcastHostWake()
+}
+
+// PeerConflict — сколько конфиг выглядит поднятым ещё на одном устройстве
+// (peer_conflict.go): рукопожатия WireGuard перехватывают сессию друг у друга.
+// Ноль, если не выглядит или WireGuard не поднят. Вернуть сессию отсюда
+// нельзя — только сказать пользователю.
+func (t *Tunnel) PeerConflict() time.Duration {
+	t.mu.RLock()
+	c := t.conflict
+	t.mu.RUnlock()
+	return time.Duration(c.seconds(time.Now())) * time.Second
+}
+
+// excusePeerConflict — свой обрыв пути (перезапуск транспорта, пробуждение):
+// отвеченные следом повторы рукопожатия — не другое устройство.
+func (t *Tunnel) excusePeerConflict() {
+	t.mu.RLock()
+	c := t.conflict
+	t.mu.RUnlock()
+	c.excuse(time.Now())
 }
 
 // IpcGet возвращает текущую статистику WireGuard в UAPI-формате.

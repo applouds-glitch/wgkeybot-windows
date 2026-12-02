@@ -22,7 +22,7 @@ const (
 	// staggered across groups", but both reasons have since moved elsewhere:
 	// StartProxy pre-fetches every group's credential before this runs, so a
 	// group's first fetch is a cache hit, and Allocate is paced by
-	// allocSemaphore and workerStagger regardless of which group a stream
+	// allocSlots and workerStagger regardless of which group a stream
 	// belongs to. What is left is only to keep the first streams of adjacent
 	// groups from dialing in the same instant — a few hundred milliseconds do
 	// that, and the last of three groups no longer starts 4-5s late for
@@ -143,7 +143,7 @@ func StartTunnelGroups(ctx context.Context, lc net.PacketConn, cfg TunnelGroupsC
 			ctx:             gCtx,
 			id:              i,
 			in:              make(chan []byte, 512),
-			priority:        make(chan []byte, tcpPriorityQueueSize),
+			priority:        make(chan []byte, priorityQueueSize),
 			out:             lc,
 			sessionID:       cfg.SessionID,
 			cert:            cfg.Cert,
@@ -185,7 +185,7 @@ func StartTunnelGroups(ctx context.Context, lc net.PacketConn, cfg TunnelGroupsC
 	// its relay (relay_rest_store.go).
 	setRelayRestPeer(cfg.PeerAddr.String())
 	loadRelayRest(time.Now())
-	go runRelayLossJudge(gCtx)
+	go runRelayLossJudge(gCtx, relayOverTCP(WorkerGroupConfig{UseUDP: cfg.UseUDP}))
 	// A stream silent under load while its siblings hear their relays leaves
 	// the rotation in seconds, not dispatchStaleAfter (silent_under_load.go).
 	go runSilentUnderLoadJudge(gCtx, allStreams)
@@ -323,6 +323,9 @@ func StartTunnelGroups(ctx context.Context, lc net.PacketConn, cfg TunnelGroupsC
 			}
 
 			now := time.Now()
+			// Our handshake messages name the indices the server seals for
+			// (peer_conflict.go), whether or not a stream takes them.
+			peerConflictNoteUplink(b[:nRead], now)
 			for _, line := range stale.observe(allStreams, now) {
 				turnLog("%s", line)
 			}
@@ -402,7 +405,10 @@ func dispatchPacket(streams []*stream, start int, now time.Time, pkt []byte) (se
 		if pass == 2 && !passedStalled {
 			break
 		}
-		if len(pkt) <= tcpPriorityPacketSize {
+		// Prefer available priority queues across fresh streams before
+		// falling back to their normal queues. Stale priority queues must not
+		// outrank a fresh stream's ordinary queue.
+		if len(pkt) <= priorityPacketSize {
 			for i := 0; i < n; i++ {
 				st := streams[(start+i)%n]
 				if !st.ready.Load() || skip(st, pass) {

@@ -26,10 +26,6 @@ const (
 	// sibling streams transmit at the same instant.
 	keepaliveSpread = 2 * time.Second
 
-	// deadStreamTimeout tolerates three missed 25s liveness windows plus jitter.
-	// Closing sooner caused correlated reconnect storms across aligned streams.
-	deadStreamTimeout = 90 * time.Second
-
 	// dispatchStaleAfter is how long a ready stream may go without a validated
 	// inbound packet before the dispatcher stops handing it chunks (see
 	// dispatchPacket in init_groups.go). A healthy stream hears the server's
@@ -67,6 +63,12 @@ const (
 	// credential, tripping the TURN 486 quota → captcha.
 	freezeSlack = 20 * time.Second
 )
+
+// deadStreamTimeout tolerates three missed 25s liveness windows plus jitter.
+// Closing sooner caused correlated reconnect storms across aligned streams.
+//
+// A var for the host tests, which cannot wait 90s.
+var deadStreamTimeout = 90 * time.Second
 
 // keepaliveEchoRetry: a ready stream sends its keepalive once more this long
 // after one that nothing answered — no echo, no data.
@@ -202,10 +204,15 @@ type streamActivity struct {
 	// stream is stale (stale) for as long as lastHeard stays there, and the
 	// next packet lifts the verdict without a turn of the judge. Zero: none.
 	silentUnderLoad atomic.Int64
+	// underLoad wakes the session's keepalive loop when that verdict is given,
+	// for the probe under load (under_load_probe.go): one token, offered and
+	// never waited for. A token left by a verdict since lifted wakes the loop
+	// for nothing — it asks whether the verdict stands before it probes.
+	underLoad chan struct{}
 }
 
 func newStreamActivity(now time.Time, phase time.Duration) *streamActivity {
-	a := &streamActivity{phase: phase, start: now}
+	a := &streamActivity{phase: phase, start: now, underLoad: make(chan struct{}, 1)}
 	a.lastRx.Store(now.UnixNano())
 	a.lastHeard.Store(now.UnixNano())
 	return a
@@ -226,8 +233,15 @@ func (a *streamActivity) noteRx(now time.Time) {
 func (a *streamActivity) heardCount() uint64 { return a.rxCount.Load() }
 
 // markSilentUnderLoad records the verdict of silence under load for the
-// silence that began at heard (a lastHeard value).
-func (a *streamActivity) markSilentUnderLoad(heard int64) { a.silentUnderLoad.Store(heard) }
+// silence that began at heard (a lastHeard value), and wakes the session's
+// keepalive loop to ask the relay about it (under_load_probe.go).
+func (a *streamActivity) markSilentUnderLoad(heard int64) {
+	a.silentUnderLoad.Store(heard)
+	select {
+	case a.underLoad <- struct{}{}:
+	default:
+	}
+}
 
 // foundSilentUnderLoad reports whether that verdict stands: given for the
 // present silence, and nothing heard since.
@@ -380,20 +394,25 @@ func waitUntil(ctx context.Context, deadline time.Time) bool {
 var keepaliveWait = waitUntilOrWake
 
 // waitUntilOrWake is waitUntil that also returns, with woke = true, when a
-// host wake is broadcast (hostWakeChannel). ok = false means ctx is done.
-func waitUntilOrWake(ctx context.Context, deadline time.Time, wake <-chan struct{}) (woke, ok bool) {
+// host wake is broadcast (hostWakeChannel), and with poked = true when the
+// judge of silence under load has left its token (streamActivity.underLoad). A
+// deadline already past takes neither: the token keeps for the next wait.
+// ok = false means ctx is done.
+func waitUntilOrWake(ctx context.Context, deadline time.Time, wake, poke <-chan struct{}) (woke, poked, ok bool) {
 	delay := time.Until(deadline)
 	if delay <= 0 {
-		return false, ctx.Err() == nil
+		return false, false, ctx.Err() == nil
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false, false
+		return false, false, false
 	case <-timer.C:
-		return false, true
+		return false, false, true
 	case <-wake:
-		return true, true
+		return true, false, true
+	case <-poke:
+		return false, true, true
 	}
 }

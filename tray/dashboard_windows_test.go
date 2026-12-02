@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wgkeybot/windows/pkg/subscription"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
@@ -41,8 +42,31 @@ func TestDashboardConfigAndTraffic(t *testing.T) {
 	if s.canConnect || !s.canDisconnect || s.status != "Подключено" || s.total != "3.0 МБ" {
 		t.Fatalf("unexpected connected state: %+v", s)
 	}
+	if s.switching {
+		t.Error("the mode is locked on a live tunnel: it switches with a reconnect")
+	}
 	if !strings.Contains(s.configNote, "обновление") {
 		t.Error("pending config update not indicated")
+	}
+	a.stats.PeerConflict = 30 * time.Second
+	if s := a.dashboardSnapshot(); s.status != winbridge.PeerConflictTitle || s.hint != winbridge.PeerConflictText {
+		t.Fatalf("a config up on another device: status %q, hint %q", s.status, s.hint)
+	}
+	a.stats.PeerConflict = 0
+	a.settings.SubscriptionExpiresAt = time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Подписка до ") {
+		t.Errorf("subscription date missing: %q", s.config)
+	}
+	a.settings.SubscriptionExpiresAt = subscription.Expired
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Подписка истекла") {
+		t.Errorf("expired subscription not said: %q", s.config)
+	}
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Нет входа в VK") {
+		t.Errorf("no VK sign-in not said: %q", s.config)
+	}
+	a.settings.VKAccount = "dpapi-blob" // окно его не расшифровывает и не показывает
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Вход в VK выполнен") || strings.Contains(s.config, "dpapi-blob") {
+		t.Errorf("VK sign-in: %q", s.config)
 	}
 	a.stats.LastHandshake = time.Time{}
 	if got := a.dashboardSnapshot().status; got != "Ожидание ответа WireGuard…" {
@@ -71,7 +95,7 @@ func TestDashboardBusyAndMissingConfig(t *testing.T) {
 	}
 	a.connecting = false
 	a.disconnecting = true
-	if s := a.dashboardSnapshot(); !s.busy || s.canConnect || s.status != "Отключение…" {
+	if s := a.dashboardSnapshot(); !s.busy || s.canConnect || s.status != "Отключение…" || !s.switching {
 		t.Fatal(s)
 	}
 	a.disconnecting = false

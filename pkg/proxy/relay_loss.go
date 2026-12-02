@@ -6,6 +6,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/binary"
 	"sync"
 	"time"
@@ -71,6 +72,12 @@ const (
 type relayLossSample struct {
 	relay    string
 	rx, lost int
+	// holes is how many gaps the lost came in (placeGapLocked): one gap of up
+	// to relayLossChunk-1 counters is one event however many it lost. Only
+	// the journal prints it (relayLossHolesNote): the judges count lost
+	// packets, and their chance bound is right only if those were lost one by
+	// one (Android audit, 2026-11-10).
+	holes int
 	// active is how many distinct seconds of the window had a packet through
 	// the relay: sustained traffic against a burst (relay_collapse.go).
 	active int
@@ -103,12 +110,35 @@ type relayLoss struct {
 	unplaced int    // lost in gaps placed on no relay, this window
 	lastAt   time.Time
 
+	// What time a take's numbers cover (relayLossSpan). A counter is booked
+	// once it is final, and under traffic that never pauses for
+	// relayLossIdleFlush that is a horizon of packets later: at holds when each
+	// counter in the ring arrived, settledAt when the latest of the delivered
+	// ones booked so far did — both as time since epoch, the first packet, so
+	// that a step of the wall clock does not pass for traffic — and end where
+	// the previous take's numbers ended: the first packet, before any take.
+	epoch     time.Time
+	at        [relayLossRing]time.Duration
+	settledAt time.Duration
+	end       time.Time
+
 	relays  []string
 	index   map[string]uint16
 	rx      []int
 	lost    []int
+	holes   []int
 	active  []int
 	lastSec []int64
+
+	// owner is the context of the proxy whose judge reset the book last
+	// (resetFor); nil: any session's traffic is booked.
+	owner context.Context
+}
+
+// relayLossSpan is the time a take's numbers cover: over long, ending ago
+// before the take.
+type relayLossSpan struct {
+	over, ago time.Duration
 }
 
 var downlinkRelayLoss = newRelayLoss()
@@ -119,16 +149,59 @@ func newRelayLoss() *relayLoss {
 
 // reset forgets everything: a new proxy, new relays. Field by field — the
 // struct holds the mutex it is called under.
-func (t *relayLoss) reset() {
+func (t *relayLoss) reset() { t.resetFor(nil) }
+
+// resetFor is reset for the proxy whose context is owner: from now on only the
+// sessions of that proxy book their downlink here (observeOf).
+//
+// Windows (in place of Android 4cf2f1d9): the book is the process's, and a
+// transport restart starts the next proxy while the sessions of the last one
+// still drain — StopProxy waits for them three seconds at most. A switch from
+// UDP to TCP in the tray had their UDP loss go on into the first window the
+// TCP judge books, at the TCP thresholds. Android has a live transport switch
+// within one proxy and tags the attempts left on the old transport stale;
+// here one proxy is one transport, and the proxy is what a session is told
+// apart by.
+func (t *relayLoss) resetFor(owner context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.owner = owner
 	t.receiver, t.have, t.base, t.top, t.last = 0, false, 0, 0, 0
 	t.left, t.hasLeft = 0, false
 	t.lastOK, t.gap, t.unplaced = false, 0, 0
 	t.seen = [relayLossRing]uint64{}
 	t.lastAt = time.Time{}
-	t.relays, t.index, t.rx, t.lost = nil, map[string]uint16{}, nil, nil
+	t.epoch, t.settledAt, t.end = time.Time{}, 0, time.Time{}
+	t.relays, t.index, t.rx, t.lost, t.holes = nil, map[string]uint16{}, nil, nil, nil
 	t.active, t.lastSec = nil, nil
+}
+
+// wgTransportHeader reads the receiver index and the counter of a WireGuard
+// transport message that came down through relay; ok is false for anything
+// else, and for a counter a peer never sends (RejectAfterMessages and up).
+func wgTransportHeader(pkt []byte, relay string) (receiver uint32, ctr uint64, ok bool) {
+	if len(pkt) < 16 || pkt[0] != 4 || relay == "" {
+		return 0, 0, false
+	}
+	ctr = binary.LittleEndian.Uint64(pkt[8:16])
+	if ctr >= device.RejectAfterMessages {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint32(pkt[4:8]), ctr, true
+}
+
+// observeDownlink books one downlink datagram that arrived through relay on a
+// session of the proxy whose context is owner: for the loss of its relay
+// (observeOf), and for the watch of a second device on the config
+// (peer_conflict.go), which takes it whatever proxy it came by — it reaches
+// WireGuard all the same. Outside the book's lock: the watch takes its own.
+func observeDownlink(owner context.Context, pkt []byte, relay string, now time.Time) {
+	receiver, _, ok := wgTransportHeader(pkt, relay)
+	if !ok {
+		return
+	}
+	peerConflictNoteReceiver(receiver, now)
+	downlinkRelayLoss.observeOf(owner, pkt, relay, now)
 }
 
 // observe books one downlink datagram that arrived through relay. Anything but
@@ -140,18 +213,29 @@ func (t *relayLoss) reset() {
 // out, and the loss judge's numbers with them (codex review of the iOS port,
 // 22.10).
 func (t *relayLoss) observe(pkt []byte, relay string, now time.Time) {
-	if len(pkt) < 16 || pkt[0] != 4 || relay == "" {
-		return
-	}
-	receiver := binary.LittleEndian.Uint32(pkt[4:8])
-	ctr := binary.LittleEndian.Uint64(pkt[8:16])
-	if ctr >= device.RejectAfterMessages {
+	t.observeOf(nil, pkt, relay, now)
+}
+
+// observeOf is observe for a session of the proxy whose context is owner: a
+// session of a proxy stopped since books nothing (resetFor). nil books always.
+func (t *relayLoss) observeOf(owner context.Context, pkt []byte, relay string, now time.Time) {
+	receiver, ctr, ok := wgTransportHeader(pkt, relay)
+	if !ok {
 		return
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if owner != nil && t.owner != nil && owner != t.owner {
+		return
+	}
 	t.lastAt = now
+	if t.epoch.IsZero() {
+		t.epoch = now
+	}
+	if t.end.IsZero() {
+		t.end = now
+	}
 	if !t.have || receiver != t.receiver {
 		// A straggler of a keypair we have already left. The counter alone
 		// does not tell one: a keypair that carried fewer than
@@ -192,6 +276,7 @@ func (t *relayLoss) observe(pkt []byte, relay string, now time.Time) {
 	}
 	t.seen[slot] = ctr + 1
 	t.relayOf[slot] = idx
+	t.at[slot] = now.Sub(t.epoch)
 	if ctr+1 > t.top {
 		t.top = ctr + 1
 	}
@@ -209,6 +294,7 @@ func (t *relayLoss) relayIndexLocked(relay string) uint16 {
 	t.relays = append(t.relays, relay)
 	t.rx = append(t.rx, 0)
 	t.lost = append(t.lost, 0)
+	t.holes = append(t.holes, 0)
 	t.active = append(t.active, 0)
 	t.lastSec = append(t.lastSec, 0)
 	return i
@@ -223,6 +309,7 @@ func (t *relayLoss) finalizeLocked(upTo uint64) {
 			t.last, t.lastOK = t.relayOf[slot], true
 			t.rx[t.last]++
 			t.seen[slot] = 0
+			t.settledAt = max(t.settledAt, t.at[slot]) // the downlink arrives shuffled
 			continue
 		}
 		t.gap++
@@ -236,6 +323,7 @@ func (t *relayLoss) placeGapLocked(next uint16) {
 	case t.gap == 0:
 	case t.lastOK && t.last == next && t.gap < relayLossChunk:
 		t.lost[next] += t.gap
+		t.holes[next]++
 	default:
 		t.unplaced += t.gap
 	}
@@ -244,19 +332,43 @@ func (t *relayLoss) placeGapLocked(next uint16) {
 
 // take returns what each relay delivered and lost since the previous take, and
 // what was lost on no relay in particular, and starts the next window.
-func (t *relayLoss) take(now time.Time) (samples []relayLossSample, unplaced int) {
+//
+// span is the time those numbers cover, and it is the time since the previous
+// take only when the downlink paused before this one: what is booked is what
+// became final, and traffic that leaves no pause of relayLossIdleFlush keeps
+// its newest counters waiting for the horizon. The numbers then end where that
+// tail begins, and the next take's begin there. Android field log, 2026-11-09,
+// RTK over TCP: three windows of 37, 137 and 30 packets printed no loss line
+// at all, and the fourth, of 2 packets, printed "last 10s" over 206 at "2/s
+// each". At 100-300 packets a second — a bench on weak LTE — the numbers run
+// 3-10 s behind, up to a whole window. The judges take them as they come; the
+// line says what they cover (Android 1c48ad0c).
+func (t *relayLoss) take(now time.Time) (samples []relayLossSample, unplaced int, span relayLossSpan) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.have && now.Sub(t.lastAt) >= relayLossIdleFlush {
 		t.finalizeLocked(t.top)
 	}
+	if t.end.IsZero() {
+		t.end = now // nothing has come yet
+	}
+	to := now
+	if t.base < t.top {
+		// A tail not yet final: the numbers end with the latest counter
+		// booked, or where they ended before if none was.
+		if to = t.epoch.Add(t.settledAt); to.Before(t.end) {
+			to = t.end
+		}
+	}
+	span = relayLossSpan{over: to.Sub(t.end), ago: now.Sub(to)}
+	t.end = to
 	unplaced, t.unplaced = t.unplaced, 0
 	out := make([]relayLossSample, 0, len(t.relays))
 	for i, relay := range t.relays {
 		if t.rx[i]+t.lost[i] > 0 {
-			out = append(out, relayLossSample{relay: relay, rx: t.rx[i], lost: t.lost[i], active: t.active[i]})
+			out = append(out, relayLossSample{relay: relay, rx: t.rx[i], lost: t.lost[i], holes: t.holes[i], active: t.active[i]})
 		}
-		t.rx[i], t.lost[i], t.active[i] = 0, 0, 0
+		t.rx[i], t.lost[i], t.holes[i], t.active[i] = 0, 0, 0, 0
 	}
-	return out, unplaced
+	return out, unplaced, span
 }

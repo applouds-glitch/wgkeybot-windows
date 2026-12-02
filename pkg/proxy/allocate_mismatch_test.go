@@ -63,7 +63,13 @@ func (c *initialAllocateRefuser) count() int {
 
 func startInitialRefusalServer(t *testing.T, n int, code stun.ErrorCode) (*initialAllocateRefuser, *turn.Server) {
 	t.Helper()
-	pc := &initialAllocateRefuser{PacketConn: listenFakeRelay(t), addresses: make(map[string]bool), refuse: n, code: code}
+	return startRefusalServerOn(t, listenFakeRelay(t), n, code)
+}
+
+// startRefusalServerOn is startInitialRefusalServer on a socket of the test's.
+func startRefusalServerOn(t *testing.T, conn net.PacketConn, n int, code stun.ErrorCode) (*initialAllocateRefuser, *turn.Server) {
+	t.Helper()
+	pc := &initialAllocateRefuser{PacketConn: conn, addresses: make(map[string]bool), refuse: n, code: code}
 	server, err := turn.NewServer(turn.ServerConfig{
 		Realm: "initial-refusal-test",
 		AuthHandler: func(a *turn.RequestAttributes) (string, []byte, bool) {
@@ -111,8 +117,8 @@ func TestInitialAllocateErrorKeepsActualCode(t *testing.T) {
 			if pc.count() != 1 {
 				t.Fatalf("Allocate retried on %d sockets", pc.count())
 			}
-			if n := len(allocSemaphore); n != 0 {
-				t.Fatalf("refused Allocate kept %d allocSemaphore slots", n)
+			if n := len(allocSlotsFor(pc.LocalAddr().String())); n != 0 {
+				t.Fatalf("refused Allocate kept %d Allocate slots", n)
 			}
 		})
 	}

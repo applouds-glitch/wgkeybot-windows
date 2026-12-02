@@ -12,6 +12,7 @@ var (
 	aqua  = color.RGBA{0x58, 0xEB, 0xD5, 0xFF}
 	green = color.RGBA{0x55, 0xE0, 0xAC, 0xFF}
 	amber = color.RGBA{0xFF, 0xCD, 0x66, 0xFF}
+	coral = color.RGBA{0xFF, 0x7A, 0x5C, 0xFF}
 	slate = color.RGBA{0xB9, 0xC7, 0xD5, 0xFF}
 )
 
@@ -21,6 +22,9 @@ const (
 	disconnected trayState = iota
 	connecting
 	connected
+	// troubled: up, but something needs a look — the relays silent, no
+	// handshake, the config up on another device, the subscription over.
+	troubled
 )
 
 // Include both notification-area and LoadImage/LR_DEFAULTSIZE frame sizes.
@@ -38,6 +42,8 @@ func renderTray(size int, state trayState, dim bool) *image.RGBA {
 	accent := slate
 	if state == connected {
 		accent = green
+	} else if state == troubled {
+		accent = coral
 	} else if state == connecting {
 		accent = amber
 		if dim {
@@ -64,7 +70,8 @@ func renderTray(size int, state trayState, dim bool) *image.RGBA {
 			roundedRect(x, y, 9.3, 7, 10.8, eyeBottom, 0.65) {
 			c = accent
 		}
-		// The badge encodes state by shape as well as colour: check, dots, minus.
+		// The badge encodes state by shape as well as colour: check, dots, minus,
+		// exclamation mark.
 		if circle(x, y, 12, 12, 3.9) {
 			c = ink
 		}
@@ -78,6 +85,8 @@ func renderTray(size int, state trayState, dim bool) *image.RGBA {
 				stroke(x, y, 11.5, 13.1, 13.6, 10.8, 0.65)
 		case connecting:
 			symbol = circle(x, y, 10.6, 12, 0.7) || circle(x, y, 13.4, 12, 0.7)
+		case troubled:
+			symbol = stroke(x, y, 12, 9.8, 12, 11.6, 0.6) || circle(x, y, 12, 13.7, 0.6)
 		default:
 			symbol = roundedRect(x, y, 10.3, 11.4, 13.7, 12.6, 0.5)
 		}

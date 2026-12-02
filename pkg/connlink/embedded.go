@@ -23,6 +23,9 @@ const MaxPayloadBytes = 65536
 type Embedded struct {
 	AccessToken string
 	Config      string
+	// SubscriptionExpiresAt — срок подписки, как его выдал бот: RFC 3339 в UTC
+	// (pkg/subscription).
+	SubscriptionExpiresAt string
 }
 
 var (
@@ -74,7 +77,7 @@ func decodeData(encoded string) (*Embedded, error) {
 		!strings.Contains(config, "[Interface]") || !strings.Contains(config, "[Peer]") {
 		return nil, &Error{Reason: FailInvalidConfig}
 	}
-	return &Embedded{AccessToken: accessToken, Config: config}, nil
+	return &Embedded{AccessToken: accessToken, Config: config, SubscriptionExpiresAt: expires}, nil
 }
 
 // inflateData снимает Base64URL без padding и zlib. Хвост за потоком zlib и

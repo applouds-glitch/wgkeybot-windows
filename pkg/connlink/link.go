@@ -136,3 +136,16 @@ func linkParams(query string) (map[string]string, bool) {
 	}
 	return params, true
 }
+
+// PrefillCandidate сообщает, что текст из буфера обмена можно сразу подставить
+// в диалог импорта: ссылка нашего сервиса (wgkeybot:// или страница
+// ServiceHost), которую Parse принимает. Голый токен — нет: токен — это любые
+// 8–64 URL-safe символа, и пароль или код из буфера, подставленный сам, ушёл
+// бы на сервер одним нажатием «Импортировать».
+func PrefillCandidate(text string) bool {
+	if len(text) > MaxLinkLength || !isServiceLink(Normalize(text)) {
+		return false
+	}
+	_, err := Parse(text)
+	return err == nil
+}

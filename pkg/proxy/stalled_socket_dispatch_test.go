@@ -18,7 +18,7 @@ import (
 // sendStalled — the field case: the direction up dead, the one down alive.
 func stalledStream(id int, stalled bool, now time.Time) *stream {
 	s := dispatchStream(id, true, now, 8)
-	s.priority = make(chan []byte, tcpPriorityQueueSize)
+	s.priority = make(chan []byte, priorityQueueSize)
 	s.overTCP.Store(true)
 	s.sendStalled.Store(stalled)
 	return s

@@ -26,11 +26,11 @@ func TestABackoffStreakSurvivesTheReturnToARelayItFailedOn(t *testing.T) {
 	var streaks []int
 	for range 4 {
 		now := time.Now()
-		head := streamAttemptOrder("u", addrs, 0, now)[0]
+		head := streamAttemptOrder("u", addrs, 0, WorkerGroupConfig{}, now)[0]
 		heads = append(heads, head)
 		noteServerHandshakeFailureAt(head, now, now)
 		st.failed(head)
-		st.headMoved(head, streamAttemptOrder("u", addrs, 0, now)[0])
+		st.headMoved(head, streamAttemptOrder("u", addrs, 0, WorkerGroupConfig{}, now)[0])
 		streaks = append(streaks, st.failStreak)
 	}
 	if want := []string{relayA, relayB, relayA, relayA}; !slices.Equal(heads, want) {

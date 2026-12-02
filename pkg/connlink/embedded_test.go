@@ -103,7 +103,8 @@ func TestPythonGeneratedBotLinkPreservesConfigExactly(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := embeddedOf(t, fixture["link"])
-	if got.Config != fixture["config"] || got.AccessToken != fixture["access_token"] {
+	if got.Config != fixture["config"] || got.AccessToken != fixture["access_token"] ||
+		got.SubscriptionExpiresAt != fixture["subscription_expires_at"] {
 		t.Fatalf("decoded %+v", got)
 	}
 	if !strings.Contains(got.Config, "#@wgt:VKLink = https://vk.com/call/join/example") {

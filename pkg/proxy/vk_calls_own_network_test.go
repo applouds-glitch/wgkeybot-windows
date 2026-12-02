@@ -75,13 +75,18 @@ func deadDNSRequestError(r *fhttp.Request) error {
 }
 
 // leaveNetwork records the host's network as left this instant, the way a
-// gateway change does (NotifyNetworkChange).
+// gateway change does (NotifyNetworkChange), on a later reading of the clock than
+// any taken before the call. Windows can give readings milliseconds apart the
+// same timestamp, and no fixed pause is sure to outlast its tick of up to 15.6ms.
 func leaveNetwork() {
-	// Windows can give the attempt start and an immediate synthetic network
-	// change the same timestamp. The real change has elapsed time between them.
-	time.Sleep(2 * time.Millisecond)
+	before := time.Now()
+	now := before
+	for !now.After(before) {
+		time.Sleep(time.Millisecond)
+		now = time.Now()
+	}
 	networkAvailability.Lock()
-	networkAvailability.leftAt = time.Now()
+	networkAvailability.leftAt = now
 	networkAvailability.Unlock()
 }
 

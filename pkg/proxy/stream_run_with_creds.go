@@ -199,6 +199,16 @@ type winner struct {
 // session while the others are cancelled/closed. The assignment is per attempt,
 // so the next reconnect goes back to the stream's own server. Retry and
 // credential rotation are managed by the calling WorkerGroup.
+//
+// With #@wgt:ExtraRelays and an extra at the head, the candidates are raced in
+// two stages: the other extras first, and the link's own relays — the reserve
+// behind them (relay_extra.go), with whatever the order has behind those — only
+// once every extra raced has failed, or none has won relayHeadStart after the
+// last step one of them took on the network, or relayReserveCap after they were
+// raced at the latest. Raced at once, the link's own won as often as the extras
+// did whenever the head failed or was slow, and a session that wins a relay
+// keeps it: the weak relay of 2026-11-04 that the extras are there to keep the
+// streams off got them back on every failed head (Android audit, 2026-11-06).
 func (s *stream) runWithCreds(ctx context.Context, user, pass string, addrs []string, cfg WorkerGroupConfig) error {
 	s.ready.Store(false)
 	// Not ready first, so the dispatcher stops adding; then what it had added for
@@ -232,15 +242,35 @@ func (s *stream) runWithCreds(ctx context.Context, user, pass string, addrs []st
 	// relay had taken the TCP connection by then (headStartExpired).
 	var headConnected atomic.Bool
 
-	launch := func(addr string) {
+	// The extras raced after the head, and the link's own behind them
+	// (reserveSplit): extras is raced when the head fails or its head start
+	// runs out, behind once the extras have had their chance.
+	split := reserveSplit(addrs, reserveRelays(addrs, cfg.ExtraRelays))
+	extras, behind := addrs[1:split], addrs[split:]
+	// extraSteps carries a step an extra's dial takes on the network — its TCP
+	// connect leaving, its Allocate going out — to the loop below: the reserve's
+	// wait runs from the extras' steps, not through their queues. Two a dial at
+	// most, so a send never blocks. Over UDP as well as TCP: the head start is
+	// TCP's here, but the extras' Allocates wait for a slot of their relay
+	// (allocSlots) over either, and only the step out of that queue starts
+	// their clock.
+	extraSteps := make(chan extraStep, 2*len(addrs))
+
+	launch := func(addr string, extra bool) {
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
 			opts := dialOpts{session: ctx}
-			if overTCP && addr == addrs[0] {
-				opts.allocating = func(release func()) { allocating <- release }
-				opts.connecting = func() { connecting <- struct{}{} }
-				opts.connected = headConnected.Store
+			switch {
+			case addr == addrs[0]:
+				if overTCP {
+					opts.allocating = func(release func()) { allocating <- release }
+					opts.connecting = func() { connecting <- struct{}{} }
+					opts.connected = headConnected.Store
+				}
+			case extra:
+				opts.allocating = func(func()) { extraSteps <- extraStep{addr, time.Now()} }
+				opts.connecting = func() { extraSteps <- extraStep{addr, time.Now()} }
 			}
 			client, raw, relay, rtt, perm, err := dialAndAllocate(raceCtx, s, user, pass, addr, cfg, opts)
 			if err != nil {
@@ -265,19 +295,89 @@ func (s *stream) runWithCreds(ctx context.Context, user, pass string, addrs []st
 		}(addr)
 	}
 
-	launch(addrs[0])
+	launch(addrs[0], false)
 	launchedCount := 1
-	fannedOut := len(addrs) == 1
+	fannedOut := len(addrs) == 1 // past the head: the extras raced
+	behindRaced := len(behind) == 0
+	extrasFailed := 0
 
-	fanOut := func() {
-		if fannedOut {
-			return
+	var behindTimer *time.Timer
+	var behindDue <-chan time.Time
+	var behindCap time.Time
+	lastStep := map[string]time.Time{} // the extras raced, by their last step on the network
+	extraFailed := map[string]bool{}
+	defer func() {
+		if behindTimer != nil {
+			behindTimer.Stop()
 		}
-		for _, a := range addrs[1:] {
-			launch(a)
+	}()
+	// behindAt is when the link's own are raced unless an extra wins first:
+	// each extra still in the race has relayReserveStep from its last step, or
+	// until behindCap while it has taken none — queued — and the reserve waits
+	// for the last of them. Zero once every extra has failed.
+	behindAt := func() (at time.Time, queued bool) {
+		for _, a := range extras {
+			if extraFailed[a] {
+				continue
+			}
+			due := behindCap
+			if step, ok := lastStep[a]; ok {
+				due = minTime(behindCap, step.Add(relayReserveStep))
+			} else {
+				queued = true
+			}
+			if due.After(at) {
+				at = due
+			}
+		}
+		return at, queued
+	}
+	waitBehind := func() {
+		if behindTimer != nil {
+			behindTimer.Stop()
+		}
+		at, _ := behindAt()
+		behindTimer = time.NewTimer(time.Until(at))
+		behindDue = behindTimer.C
+	}
+	noteStep := func(step extraStep) {
+		if step.at.After(lastStep[step.addr]) {
+			lastStep[step.addr] = step.at
+		}
+	}
+	raceBehind := func(cause reserveCause) {
+		behindRaced = true
+		if behindTimer != nil {
+			behindTimer.Stop()
+		}
+		behindDue = nil
+		for _, a := range behind {
+			launch(a, false)
 			launchedCount++
 		}
+		reserveRaced(s.id, cause)
+	}
+	// fanOut races what comes after the head: the extras, with the link's own
+	// held back behind them — or, with no other extra to race, the link's own
+	// at once. It returns the words for the caller's line.
+	fanOut := func() string {
 		fannedOut = true
+		if len(extras) == 0 {
+			if len(behind) > 0 {
+				raceBehind(reserveAtOnce)
+			}
+			return fmt.Sprint(behind)
+		}
+		for _, a := range extras {
+			launch(a, true)
+			launchedCount++
+		}
+		if behindRaced {
+			return fmt.Sprint(extras)
+		}
+		behindCap = time.Now().Add(relayReserveCap)
+		waitBehind()
+		return fmt.Sprintf("%v, the link's own %v behind them", extras, behind)
 	}
 
 	var headRelease func()
@@ -321,12 +421,49 @@ func (s *stream) runWithCreds(ctx context.Context, user, pass string, addrs []st
 			// waiting for an Allocate slot have this one's. The Allocate itself
 			// runs on — see relayHeadStart. A TCP connect that is still hanging
 			// holds no slot yet; it runs on as well, and is closed if it loses.
-			turnLog("[STREAM %d] %s — racing %v (group %d)",
-				s.id, headStartExpired(addrs[0], headRelease != nil, headConnected.Load()), addrs[1:], cfg.GroupID)
 			if headRelease != nil {
 				headRelease()
 			}
-			fanOut()
+			racing := fanOut()
+			turnLog("[STREAM %d] %s — racing %s (group %d)",
+				s.id, headStartExpired(addrs[0], headRelease != nil, headConnected.Load()), racing, cfg.GroupID)
+		case step := <-extraSteps:
+			noteStep(step)
+			if !behindRaced {
+				waitBehind()
+			}
+		case <-behindDue:
+			behindDue = nil
+			if behindRaced {
+				continue
+			}
+			// A step already sent counts, though the timer was ready first in
+			// this select (Codex, 2026-11-06).
+			for drained := false; !drained; {
+				select {
+				case step := <-extraSteps:
+					noteStep(step)
+				default:
+					drained = true
+				}
+			}
+			at, queued := behindAt()
+			if time.Now().Before(at) {
+				waitBehind()
+				continue
+			}
+			var why string
+			cause := reserveAfterSteps
+			switch {
+			case queued:
+				why, cause = fmt.Sprintf("an extra of %v is still queued %v after they were raced", extras, relayReserveCap), reserveAfterCap
+			case !at.Before(behindCap):
+				why, cause = fmt.Sprintf("no extra of %v has won %v after they were raced", extras, relayReserveCap), reserveAfterCap
+			default:
+				why = fmt.Sprintf("no extra of %v has won %v after its last step on the network", extras, relayReserveStep)
+			}
+			raceBehind(cause)
+			turnLog("[STREAM %d] %s — racing the link's own %v (group %d)", s.id, why, behind, cfg.GroupID)
 		case attempt := <-errCh:
 			failed = append(failed, attempt)
 			err := attempt.err
@@ -336,10 +473,24 @@ func (s *stream) runWithCreds(ctx context.Context, user, pass string, addrs []st
 				// error otherwise (only "all servers failed" ever surfaces it),
 				// and a stream's own server refusing Allocate on every reconnect was
 				// invisible in the log except as a second Dial line one RTT later.
-				turnLog("[STREAM %d] %s failed (%v) — fanning out to %v (group %d)",
-					s.id, addrs[0], err, addrs[1:], cfg.GroupID)
-				fanOut()
-			} else if len(failed) == launchedCount {
+				racing := fanOut()
+				turnLog("[STREAM %d] %s failed (%v) — fanning out to %s (group %d)",
+					s.id, addrs[0], err, racing, cfg.GroupID)
+				continue
+			}
+			if !behindRaced && slices.Contains(extras, attempt.addr) {
+				extraFailed[attempt.addr] = true
+				if extrasFailed++; extrasFailed == len(extras) {
+					raceBehind(reserveAfterFailures)
+					turnLog("[STREAM %d] every extra of %v has failed — racing the link's own %v (group %d)",
+						s.id, extras, behind, cfg.GroupID)
+					continue
+				}
+				// Its steps no longer hold the reserve back; the queued ones
+				// still have their time (Codex, 2026-11-06).
+				waitBehind()
+			}
+			if len(failed) == launchedCount {
 				raced := newRaceError(failed)
 				if spoke := raced.spokesman(); raced.overrulesLast() {
 					turnLog("[STREAM %d] all %d servers failed; acting on what %s answered (%v), not on the last to fail, %s (%v) (group %d)",
@@ -504,6 +655,52 @@ func quotaGraceApplies(err error, user, used string, replaced bool) (quota, sile
 // loser path releases that allocation properly.
 const relayHeadStart = 1200 * time.Millisecond
 
+// relayReserveCap is the longest the link's own relays wait behind the extras
+// raced after a failed head (runWithCreds) while no extra has taken a step on
+// the network — queued for an Allocate slot of its relay (allocSlots), or over
+// TCP behind the connects already paced to its relay (relay_connect_pacing.go,
+// half a second and more apart). The wait runs from
+// the extras' steps so that their queues do not hand the race to the link's
+// own, whose queues are empty — nothing else dials them; but a queue can be
+// long, and four head starts is three or four connects paced to one relay
+// before the reserve is raced anyway.
+//
+// A var for the tests, which set it out of the way of a slow host or short.
+var relayReserveCap = 4 * relayHeadStart
+
+// relayReserveStep is how long the link's own wait after an extra's last step
+// on the network: the head start the head had over TCP. Over UDP an extra's
+// Allocate has allocateSilenceTimeout; the reserve goes in before it runs out.
+// A var for the tests, as above.
+var relayReserveStep = relayHeadStart
+
+// extraStep is a step an extra's dial took on the network, and when.
+type extraStep struct {
+	addr string
+	at   time.Time
+}
+
+// reserveCause is why the link's own relays were raced behind the extras.
+type reserveCause int
+
+const (
+	reserveAtOnce        reserveCause = iota // no other extra to race
+	reserveAfterFailures                     // every extra raced failed
+	reserveAfterSteps                        // none won relayHeadStart after its last step
+	reserveAfterCap                          // relayReserveCap ran out, an extra queued or not
+)
+
+// reserveRaced is called as the link's own are raced behind the extras. A seam
+// for the tests, which have to know why without timing it.
+var reserveRaced = func(stream int, cause reserveCause) {}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 // headStartExpired says what the first relay had not done when its head start
 // ran out: answered its Allocate, taken the connection but left the dial
 // queued for an Allocate slot — the clock that started with the connect goes
@@ -549,10 +746,10 @@ var relayTCPAllocateTimeout = dataPlaneHandshakeTimeout
 
 // dialAndAllocate dials one TURN server and performs the Allocate handshake,
 // measuring the Dial→Allocate latency — the network part only, not the time
-// spent queued on allocSemaphore, which said nothing about the server and once
+// spent queued on allocSlots, which said nothing about the server and once
 // booked a 6s "rtt" against a relay that answered in 230ms. On any error it
 // closes whatever it opened and returns. On success the caller owns
-// client/raw/relay. Uses ctx for the dial, the allocSemaphore wait and the
+// client/raw/relay. Uses ctx for the dial, the allocSlots wait and the
 // Allocate itself so a cancelled race aborts promptly.
 //
 // Each attempt gets its own permWatch, wired into the pion logger factory
@@ -687,26 +884,27 @@ func dialAndAllocate(ctx context.Context, s *stream, user, pass, addr string, cf
 
 	dialed := time.Since(dialStart)
 
+	slots := allocSlotsFor(addr)
 	select {
-	case allocSemaphore <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-ctx.Done():
 		client.Close()
 		raw.Close()
 		return nil, nil, nil, 0, nil, ctx.Err()
 	}
 	var releaseOnce sync.Once
-	releaseSlot := func() { releaseOnce.Do(func() { <-allocSemaphore }) }
+	releaseSlot := func() { releaseOnce.Do(func() { <-slots }) }
 	if opts.allocating != nil {
 		opts.allocating(releaseSlot)
 	}
 	if overTCP {
-		// An Allocate over TCP may wait up to relayTCPAllocateTimeout, and the
-		// slots are the whole process's (allocSemaphore; Android's are per
-		// relay): past the head start it gives its slot up whatever the race
-		// is doing — a first relay that connected after the others were raced
-		// started no clock of the race's, and three of them held every slot
-		// for eight seconds (Codex review of the Windows port, 2026-10-23).
-		// The request itself runs on.
+		// An Allocate over TCP may wait up to relayTCPAllocateTimeout: past the
+		// head start it gives its relay's slot up whatever the race is doing —
+		// a first relay that connected after the others were raced started no
+		// clock of the race's, and three of them held every slot for eight
+		// seconds (Codex review of the Windows port, 2026-10-23, when the slots
+		// were the process's; per relay since, as Android's). The request
+		// itself runs on.
 		slotTimer := time.AfterFunc(relayHeadStart, releaseSlot)
 		defer slotTimer.Stop()
 	}
@@ -727,6 +925,14 @@ func dialAndAllocate(ctx context.Context, s *stream, user, pass, addr string, cf
 	}
 	allocStart := time.Now()
 	relay, err := allocateWithDeadline(allocCtx, allocTimeout, func() (net.PacketConn, error) {
+		// Counted while it runs, and on success till it is booked live below —
+		// never in neither count (relay_return.go). Inside the closure so that
+		// the live booking (trackAllocation) comes before the count is let go,
+		// whichever way the call ends: allocateWithDeadline aborts an Allocate
+		// past its deadline (closes the client) and waits for it, so none runs
+		// on uncounted.
+		allocated := noteAllocating(user, addr)
+		defer allocated()
 		relay, err := client.Allocate()
 		if err != nil {
 			return nil, err
@@ -793,7 +999,7 @@ func dialAndAllocate(ctx context.Context, s *stream, user, pass, addr string, cf
 // same second, one socket's Allocate got no answer to any of its seven copies
 // while its siblings' were answered in one round trip — a 5-tuple the server
 // (or a balancer in front of it) had blackholed, and retransmitting on it buys
-// nothing. Meanwhile that socket held one of the three allocSemaphore slots
+// nothing. Meanwhile that socket held one of the three Allocate slots
 // for the whole 7.8s, queueing the healthy dials behind it: with two blackholed
 // first, streams 8 and 9 waited 5.5s for a slot, and a stream whose two
 // servers both drew a dead tuple spent 16s before its first retry.

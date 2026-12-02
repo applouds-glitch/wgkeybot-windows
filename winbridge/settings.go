@@ -24,6 +24,10 @@ type AppSettings struct {
 	AutoConnect bool `json:"auto_connect"`
 	// AccessToken — Bearer-токен для /api/v1/config, полученный при init.
 	AccessToken string `json:"access_token,omitempty"`
+	// SubscriptionExpiresAt — срок подписки, как его выдал control plane при
+	// импорте и при каждом обновлении конфига (RFC 3339, UTC; pkg/subscription).
+	// subscription.Expired — сервер отказал токену за истёкшую подписку.
+	SubscriptionExpiresAt string `json:"subscription_expires_at,omitempty"`
 	// Mode — режим работы туннеля (vpn / socks). По умолчанию vpn.
 	Mode Mode `json:"mode"`
 	// SocksPort — порт локального SOCKS5-сервера в режиме socks.
@@ -45,6 +49,9 @@ type AppSettings struct {
 	// RelayTransport — транспорт до релеев (relay_transport.go): пусто — как в
 	// конфиге, "udp" или "tcp" — выбор в трее поверх конфига.
 	RelayTransport RelayTransport `json:"relay_transport,omitempty"`
+	// VKAccount — сессия VK, в которую пользователь вошёл в трее (vkaccount.go):
+	// base64(DPAPI(Cookie-заголовка «remixsid=…; p=…»)), пусто — входа нет.
+	VKAccount string `json:"vk_account_dpapi,omitempty"`
 }
 
 // normalize проставляет дефолты для отсутствующих/некорректных полей.

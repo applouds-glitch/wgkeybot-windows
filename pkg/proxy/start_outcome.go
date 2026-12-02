@@ -119,3 +119,14 @@ func startTimeoutCode(credsObtained, vkHeard, carriedNothing bool) int32 {
 	}
 	return -1
 }
+
+// startVKAccountRejected: VK no longer accepts the signed-in VK session the
+// tray handed the proxy (errVKAccountRejected). The tray forgets it and asks
+// the user to sign in again; another attempt would ask VK the same. Android
+// 529dfad4 calls it -6, the code this port gave startRelaysCarryNothing, so
+// here it is -7 (the iOS port's choice too).
+const startVKAccountRejected int32 = -7
+
+// startVKAccountBanned: VK says the signed-in account is deleted or banned
+// (errVKAccountBanned). Like -7, except the tray asks for another account.
+const startVKAccountBanned int32 = -8

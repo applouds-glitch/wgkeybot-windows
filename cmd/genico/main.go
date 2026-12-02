@@ -51,6 +51,7 @@ func main() {
 	}{
 		{"app", "Приложение", ico},
 		{"tray-connected", "Подключено", assets.IconConnected()},
+		{"tray-troubled", "Подключено, есть проблема", assets.IconTroubled()},
 		{"tray-connecting", "Подключение", assets.IconConnecting()},
 		{"tray-connecting-dim", "Подключение · пульс", assets.IconConnectingDim()},
 		{"tray-disconnected", "Отключено", assets.IconDisconnected()},

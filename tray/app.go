@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/systray"
 	"github.com/wgkeybot/windows/assets"
+	"github.com/wgkeybot/windows/pkg/subscription"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
@@ -40,6 +40,9 @@ type App struct {
 	// expertActive — текущее подключение поднято с переопределениями режима
 	// эксперта (a.cfg — уже наложенная копия, см. winbridge.ApplyExpert).
 	expertActive bool
+	// iconTroubled — в трее сейчас иконка «подключено, есть проблема»
+	// (linkTroubled), а не зелёная галочка.
+	iconTroubled bool
 	dashboard    atomic.Uintptr
 	// expertWindow — открытое окно режима эксперта (0 — закрыто); expertOpening
 	// держится, пока окно создаётся и живёт, чтобы второй клик не открыл второе.
@@ -48,11 +51,24 @@ type App struct {
 	// relaySwitchMu — по одному переключению транспорта до релеев за раз
 	// (switchRelayTransport).
 	relaySwitchMu sync.Mutex
+	// modeSwitchMu — по одной смене режима поднятого туннеля за раз
+	// (switchMode); liveMode — режим, в котором поднят a.manager.
+	modeSwitchMu  sync.Mutex
+	liveMode      winbridge.Mode
 	linkCheck     linkCheckState
 	exiting       atomic.Bool
 	actions       chan func()
 	disconnecting bool
 	blinkMu       sync.Mutex
+
+	// mStatus и mSubscription — неактивные строки в начале меню: что с
+	// подключением и до какого числа подписка (refreshMenuStatusLocked).
+	// menuStatus и menuSubscription — что в них написано сейчас, чтобы не
+	// трогать меню на каждом опросе.
+	mStatus          *systray.MenuItem
+	mSubscription    *systray.MenuItem
+	menuStatus       string
+	menuSubscription string
 
 	mOpen *systray.MenuItem
 
@@ -60,6 +76,7 @@ type App struct {
 	mDisconnect *systray.MenuItem
 	mImport     *systray.MenuItem
 	mUpdate     *systray.MenuItem
+	mVKAccount  *systray.MenuItem
 	mAutoConn   *systray.MenuItem
 	mAutoRefr   *systray.MenuItem
 	mModeVPN    *systray.MenuItem
@@ -84,6 +101,8 @@ type App struct {
 	nextAutoRefresh atomic.Int64
 	// checkingUpdate — идёт проверка версии на GitHub (update_windows.go).
 	checkingUpdate atomic.Bool
+	// vkSigningIn — открыто окно входа в VK (vkaccount.go): второе не открывается.
+	vkSigningIn atomic.Bool
 }
 
 const (
@@ -114,6 +133,13 @@ func (a *App) OnReady() {
 	systray.SetIcon(assets.IconDisconnected())
 	systray.SetTooltip("Отключено")
 
+	a.mStatus = systray.AddMenuItem("Отключено", "Состояние подключения")
+	a.mStatus.Disable()
+	a.menuStatus = "Отключено"
+	a.mSubscription = systray.AddMenuItem("", "Срок подписки, как его выдал сервер")
+	a.mSubscription.Disable()
+	a.mSubscription.Hide()
+	systray.AddSeparator()
 	a.mOpen = systray.AddMenuItem("Открыть WgKeyBot", "Состояние, конфиг и трафик")
 	systray.AddSeparator()
 	a.mConnect = systray.AddMenuItem("Подключить", "Подключиться с сохранённым конфигом")
@@ -122,6 +148,7 @@ func (a *App) OnReady() {
 	systray.AddSeparator()
 	a.mImport = systray.AddMenuItem("Импорт токена...", "Получить конфиг по токену")
 	a.mUpdate = systray.AddMenuItem("Обновить конфиг", "Перезагрузить конфиг по сохранённому токену")
+	a.mVKAccount = systray.AddMenuItem(vkMenuSignIn, vkMenuSignInHint)
 	a.mAutoConn = systray.AddMenuItem("Подключаться при запуске", "Автоматически поднимать VPN при старте")
 	if a.settings.AutoConnect {
 		a.mAutoConn.Check()
@@ -155,6 +182,8 @@ func (a *App) OnReady() {
 
 	a.loadConfigInfo()
 	a.refreshRelayChecks()
+	a.refreshVKAccountItem()
+	a.refreshMenuStatus()
 	go a.runDashboard()
 	go a.eventLoop()
 
@@ -205,6 +234,8 @@ func (a *App) eventLoop() {
 			go a.doImport()
 		case <-a.mUpdate.ClickedCh:
 			go a.doUpdate()
+		case <-a.mVKAccount.ClickedCh:
+			go a.doVKAccount()
 		case <-a.mAutoConn.ClickedCh:
 			a.doAutoConnectToggle()
 		case <-a.mAutoRefr.ClickedCh:
@@ -261,18 +292,50 @@ func (a *App) doAutoRefreshToggle() {
 	}
 }
 
+// doSetMode запоминает режим. Поднятый туннель переподключается в нём сразу
+// (switchMode) — раньше трей просил сначала отключиться; подключение или
+// отключение, которое ещё идёт, выбор не принимает: неясно, к какому из
+// режимов оно придёт.
 func (a *App) doSetMode(mode winbridge.Mode) {
 	a.mu.Lock()
-	busy := a.manager != nil || a.connecting || a.disconnecting
+	busy := a.connecting || a.disconnecting
+	live := a.manager != nil
 	if !busy {
 		a.settings.Mode = mode
 		winbridge.SaveSettings(a.settings)
 	}
 	a.mu.Unlock()
 	a.refreshModeChecks()
-	if busy {
-		go ShowInfo("Смена режима", "Сначала отключитесь, затем выберите режим.")
+	switch {
+	case busy:
+		go ShowInfo("Смена режима", "Дождитесь конца подключения или отключения и выберите режим снова.")
+	case live:
+		go a.switchMode()
 	}
+}
+
+// switchMode переподключает поднятый туннель в режиме, выбранном сейчас, если
+// он поднят в другом. Смены идут по одной, и каждая применяет выбор на момент
+// применения: два быстрых клика иначе переподключали бы дважды, и последним мог
+// примениться не последний выбор (как switchRelayTransport).
+func (a *App) switchMode() {
+	a.modeSwitchMu.Lock()
+	defer a.modeSwitchMu.Unlock()
+	a.mu.Lock()
+	mode := a.settings.Mode
+	stale := a.manager != nil && !a.connecting && !a.disconnecting && a.liveMode != mode
+	a.mu.Unlock()
+	if !stale {
+		return
+	}
+	name := "VPN"
+	if mode == winbridge.ModeSOCKS {
+		name = "SOCKS-прокси"
+	}
+	log.Printf("[Tray] mode switched to %s on a live tunnel: reconnecting", mode)
+	go Notify("Режим", "Переключаемся на "+name+"…", niifInfo)
+	a.teardown()
+	a.doConnect()
 }
 
 // doSetRelayTransport запоминает выбор транспорта до релеев. Поднятый туннель
@@ -388,6 +451,7 @@ func (a *App) connect(automatic bool) {
 	defer func() {
 		a.mu.Lock()
 		a.connecting = false
+		a.refreshMenuStatusLocked()
 		a.mu.Unlock()
 	}()
 
@@ -395,7 +459,7 @@ func (a *App) connect(automatic bool) {
 	if err != nil {
 		log.Printf("[Tray] config resolve error: %v", err)
 		if !automatic {
-			go ShowError("Ошибка выбора конфига", err.Error())
+			go a.offerImport("Конфиг не найден", "Конфига ещё нет: его даёт бот.")
 		}
 		return
 	}
@@ -417,6 +481,8 @@ func (a *App) connect(automatic bool) {
 	cfg, expertOn := winbridge.ApplyExpert(cfg, settings.ExpertSettings())
 	// И транспорт до релеев, выбранный в трее, — на ту же копию.
 	cfg = winbridge.ApplyRelayTransport(cfg, settings.RelayTransport)
+	// И вход в VK: креды TURN — от имени аккаунта, пока VK не пускает анонимно.
+	cfg = winbridge.ApplyVKAccount(cfg, settings)
 	mgr := winbridge.NewManager(cfg)
 	mgr.SetMode(settings.Mode, settings.SocksPort)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -428,6 +494,7 @@ func (a *App) connect(automatic bool) {
 		return
 	}
 	a.manager = mgr
+	a.liveMode = settings.Mode
 	a.cfg = cfg
 	a.expertActive = expertOn
 	a.activeConfigHash = a.settings.LastConfigHash
@@ -444,8 +511,11 @@ func (a *App) connect(automatic bool) {
 		a.mu.Unlock()
 		cancel()
 		a.setDisconnected()
-		if !automatic && !errors.Is(err, context.Canceled) {
-			go ShowError("Ошибка подключения", err.Error())
+		a.noteVKRefusal(err, cfg.TURN.VKAccount)
+		// Вход в VK предлагается и автоподключению при запуске: без него оно
+		// не поднимется никогда, а пользователь не узнал бы почему.
+		if (!automatic || winbridge.NeedsVKSignIn(err)) && !errors.Is(err, context.Canceled) {
+			go a.explainConnectError(err)
 		}
 		return
 	}
@@ -486,6 +556,7 @@ func (a *App) doWatchdogReconnect() {
 	defer func() {
 		a.mu.Lock()
 		a.connecting = false
+		a.refreshMenuStatusLocked()
 		a.mu.Unlock()
 	}()
 
@@ -516,7 +587,10 @@ func (a *App) doWatchdogReconnect() {
 			return
 		}
 
-		mgr := winbridge.NewManager(cfg)
+		// Вход в VK — тот, что сохранён сейчас: вышли или вошли после
+		// подключения — действует с этого переподключения.
+		attemptCfg := winbridge.ApplyVKAccount(cfg, a.settingsSnapshot())
+		mgr := winbridge.NewManager(attemptCfg)
 		mgr.SetMode(mode, socksPort)
 		ctx, cancel := context.WithCancel(context.Background())
 
@@ -528,7 +602,8 @@ func (a *App) doWatchdogReconnect() {
 			return
 		}
 		a.manager = mgr
-		a.cfg = cfg
+		a.liveMode = mode
+		a.cfg = attemptCfg
 		a.cancel = cancel
 		a.mu.Unlock()
 
@@ -566,6 +641,11 @@ func (a *App) doWatchdogReconnect() {
 
 		if stopped || !retry {
 			a.setDisconnected()
+			a.noteVKRefusal(err, attemptCfg.TURN.VKAccount)
+			if winbridge.NeedsVKSignIn(err) && !stopped {
+				go a.offerVKSignIn("Не удалось переподключиться", err)
+				return
+			}
 			// «VK не отвечает» и «релеи не возят данные» не терминальные —
 			// попытки шли, — но и молча отключаться после них нельзя: пользователь
 			// должен знать, что дело в сети, и что TCP до релеев может помочь.
@@ -633,6 +713,20 @@ func (a *App) doTurnFatal(mgr *winbridge.Manager, reason string) {
 	}
 
 	log.Printf("[Tray] TURN fatal: %s", reason)
+	err := winbridge.TurnFatalError(reason)
+	a.mu.Lock()
+	var used string
+	if a.cfg != nil {
+		used = a.cfg.TURN.VKAccount
+	}
+	a.mu.Unlock()
+	a.noteVKRefusal(err, used)
+	if winbridge.NeedsVKSignIn(err) {
+		// VK перестал пускать посреди сессии: тот же вопрос, что при подключении.
+		a.doDisconnect()
+		go a.offerVKSignIn("Соединение остановлено", err)
+		return
+	}
 	go Notify("VPN", "Соединение остановлено: "+turnFatalMessage(reason), niifError)
 	a.doDisconnect()
 }
@@ -645,11 +739,9 @@ func (a *App) doTurnFatal(mgr *winbridge.Manager, reason string) {
 // в зависимости от того, оборвалось соединение при подключении или посреди
 // сессии.
 func turnFatalMessage(reason string) string {
-	switch {
-	case strings.Contains(reason, "CALL_REQUIRES_AUTH"):
-		return "VK авторизация устарела (CALL_REQUIRES_AUTH) — обновите конфиг через «Импорт токена...»"
-	case strings.Contains(reason, "CALL_UNAVAILABLE"):
-		return "VK-звонок завершён/удалён или ссылка недействительна (CALL_UNAVAILABLE) — получите новую ссылку и обновите конфиг"
+	switch err := winbridge.TurnFatalError(reason); {
+	case winbridge.NeedsVKSignIn(err), winbridge.NeedsFreshConfig(err):
+		return err.Error()
 	default:
 		return "не удалось восстановить соединение — попробуйте переподключиться позже или обновите конфиг"
 	}
@@ -673,8 +765,9 @@ func (a *App) teardown() bool {
 	mgr, cancel := a.manager, a.cancel
 	a.manager, a.cancel = nil, nil
 	a.disconnecting = true
+	a.refreshMenuStatusLocked()
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); a.disconnecting = false; a.mu.Unlock() }()
+	defer func() { a.mu.Lock(); a.disconnecting = false; a.refreshMenuStatusLocked(); a.mu.Unlock() }()
 	if cancel != nil {
 		cancel()
 	}
@@ -697,7 +790,14 @@ func (a *App) doImport() {
 		return
 	}
 	defer a.refreshing.Store(false)
-	raw, err := InputDialog("WgKeyBot Импорт", "Вставьте токен из бота или ссылку с конфигом:")
+	// Ссылка из бота, уже скопированная, подставляется сама: шаг с Ctrl+V
+	// лишний (Android и iOS тоже читают буфер). Только ссылка нашего сервиса —
+	// не любой текст, похожий на токен (connlink.PrefillCandidate).
+	prompt, initial := "Вставьте токен из бота или ссылку с конфигом:", importPrefill()
+	if initial != "" {
+		prompt = "Ссылка из буфера обмена уже вставлена:"
+	}
+	raw, err := InputDialog("WgKeyBot Импорт", prompt, initial)
 	if err != nil {
 		log.Printf("[Tray] input dialog error: %v", err)
 		return
@@ -706,7 +806,7 @@ func (a *App) doImport() {
 		return
 	}
 
-	data, accessToken, err := winbridge.PrepareImport(raw)
+	fetched, err := winbridge.PrepareImport(raw)
 	if err != nil {
 		var upg *winbridge.UpgradeRequiredError
 		if errors.As(err, &upg) {
@@ -717,6 +817,7 @@ func (a *App) doImport() {
 		return
 	}
 
+	data := fetched.Config
 	if _, err := winbridge.SaveConfig(data); err != nil {
 		go ShowError("Ошибка сохранения", err.Error())
 		return
@@ -724,10 +825,13 @@ func (a *App) doImport() {
 
 	hash := winbridge.ConfigHash(data)
 	a.mu.Lock()
-	a.settings.AccessToken = accessToken
+	a.settings.AccessToken = fetched.AccessToken
+	// Ссылка или сервер без срока — прежний срок к новой сессии не относится.
+	a.settings.SubscriptionExpiresAt = fetched.SubscriptionExpiresAt
 	a.settings.LastConfigHash = hash
 	a.settings.LastRefresh = time.Now()
 	winbridge.SaveSettings(a.settings)
+	a.refreshMenuStatusLocked()
 	a.mu.Unlock()
 	a.loadConfigInfo()
 
@@ -750,40 +854,44 @@ func (a *App) doUpdate() { a.refreshConfig(true) }
 // последним сохранённым, не пересохраняется — раньше ручное обновление рвало
 // туннель даже ради того же самого конфига. Ручное при этом всё же
 // переподключает туннель, поднятый на более старом конфиге: его могло
-// сохранить, не применив, фоновое обновление.
-func (a *App) refreshConfig(manual bool) {
+// сохранить, не применив, фоновое обновление. Возвращает, чем кончилось:
+// «обновить и подключиться» (actionable.go) подключается только с новым
+// конфигом.
+func (a *App) refreshConfig(manual bool) refreshOutcome {
 	if !a.refreshing.CompareAndSwap(false, true) {
-		return
+		return refreshFailed
 	}
 	defer a.refreshing.Store(false)
 	settings := a.settingsSnapshot()
 	if settings.AccessToken == "" {
 		if manual {
-			go ShowError("Обновление конфига",
-				"Сессия не найдена.\nСначала выполните «Импорт токена...».")
+			go a.offerImport("Обновление конфига", "Сессия не найдена: конфиг ещё не импортирован.")
 		}
-		return
+		return refreshFailed
 	}
-	data, err := winbridge.FetchConfig(settings.AccessToken)
+	fetched, err := winbridge.FetchConfig(settings.AccessToken)
+	if errors.Is(err, winbridge.ErrSubscriptionExpired) {
+		// Сервер сказал прямо: подписка кончилась — окно состояния скажет
+		// «Подписка истекла», пока следующее обновление не принесёт новый срок.
+		// Только на этот ответ: прочие 401 о сроке ничего не говорят.
+		a.setSubscription(subscription.Expired)
+	}
 	if err != nil {
 		if !manual {
 			log.Printf("[Tray] auto-refresh: fetch failed: %v", err)
 			a.nextAutoRefresh.Store(time.Now().Add(autoRefreshRetry).Unix())
-			return
+			return refreshFailed
 		}
-		if errors.Is(err, winbridge.ErrUnauthorized) {
-			go ShowError("Обновление конфига", winbridge.ErrUnauthorized.Error())
-		} else {
-			var upg *winbridge.UpgradeRequiredError
-			if errors.As(err, &upg) {
-				go ShowError("Требуется обновление", upg.Error())
-			} else {
-				go ShowError("Ошибка обновления", err.Error())
-			}
-		}
-		return
+		go a.explainRefreshError(err)
+		return refreshFailed
 	}
 
+	data := fetched.Config
+	// Срок — при любом ответе с ним, и при совпавшем конфиге тоже: продление
+	// подписки конфиг не меняет.
+	if fetched.SubscriptionExpiresAt != "" {
+		a.setSubscription(fetched.SubscriptionExpiresAt)
+	}
 	hash := winbridge.ConfigHash(data)
 	if hash == settings.LastConfigHash {
 		a.mu.Lock()
@@ -792,17 +900,17 @@ func (a *App) refreshConfig(manual bool) {
 		a.mu.Unlock()
 		if !manual {
 			log.Printf("[Tray] auto-refresh: config unchanged")
-			return
+			return refreshUnchanged
 		}
 		// Сохранённый конфиг совпал, но фоновое обновление могло сохранить его,
 		// не применив: туннель тогда работает на старом. Ручное обновление
 		// сравнивает с тем, на котором он поднят, — как и дашборд, который в
 		// этот момент пишет «есть обновление».
 		if a.applyToLiveTunnel(hash, "Обновление", "Конфиг обновлён, переподключение...") {
-			return
+			return refreshUnchanged
 		}
 		go Notify("Обновление", "Конфиг актуален", niifInfo)
-		return
+		return refreshUnchanged
 	}
 
 	if _, err := winbridge.SaveConfig(data); err != nil {
@@ -811,7 +919,7 @@ func (a *App) refreshConfig(manual bool) {
 		} else {
 			log.Printf("[Tray] auto-refresh: save failed: %v", err)
 		}
-		return
+		return refreshFailed
 	}
 	a.mu.Lock()
 	a.settings.LastConfigHash = hash
@@ -822,14 +930,27 @@ func (a *App) refreshConfig(manual bool) {
 
 	if !manual {
 		log.Printf("[Tray] auto-refresh: new config saved, applies on next connect")
-		return
+		return refreshChanged
 	}
 
 	// Если VPN активен — переподключаемся на свежий конфиг.
 	if a.applyToLiveTunnel(hash, "Обновление", "Конфиг обновлён, переподключение...") {
-		return
+		return refreshChanged
 	}
 	go Notify("Обновление", "Конфиг обновлён", niifInfo)
+	return refreshChanged
+}
+
+// setSubscription сохраняет срок подписки (pkg/subscription) в settings.json.
+func (a *App) setSubscription(raw string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settings.SubscriptionExpiresAt == raw {
+		return
+	}
+	a.settings.SubscriptionExpiresAt = raw
+	winbridge.SaveSettings(a.settings)
+	a.refreshMenuStatusLocked()
 }
 
 // applyToLiveTunnel переподключает поднятый туннель, если он работает не на
@@ -876,6 +997,10 @@ func (a *App) watchStatus(ctx context.Context, mgr *winbridge.Manager) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	networkTick := 0
+	// conflictAlerted — уведомление о втором устройстве уже показано: одно на
+	// конфликт, а не на каждый опрос; кончился конфликт — следующий скажется
+	// снова.
+	conflictAlerted := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -894,7 +1019,26 @@ func (a *App) watchStatus(ctx context.Context, mgr *winbridge.Manager) {
 		a.stats = st
 		connAt, settings := a.connectedAt, a.settings
 		systray.SetTooltip(buildTooltip(time.Since(connAt), st, settings))
+		// Под тем же замком, что и проверка a.manager выше: отключение,
+		// пришедшее следом, поставит свою иконку уже после этой.
+		if troubled := linkTroubled(st, connAt, settings.SubscriptionExpiresAt, time.Now()); troubled != a.iconTroubled {
+			a.iconTroubled = troubled
+			if troubled {
+				systray.SetIcon(assets.IconTroubled())
+			} else {
+				systray.SetIcon(assets.IconConnected())
+			}
+		}
+		a.refreshMenuStatusLocked()
 		a.mu.Unlock()
+		switch {
+		case st.OnAnotherDevice() && !conflictAlerted:
+			conflictAlerted = true
+			log.Printf("[Tray] the config looks to be up on another device too")
+			go Notify(winbridge.PeerConflictTitle, winbridge.PeerConflictText, niifWarning)
+		case !st.OnAnotherDevice() && conflictAlerted:
+			conflictAlerted = false
+		}
 		a.maybeAutoRefresh(st)
 		networkTick++
 		if networkTick%5 != 0 {
@@ -922,15 +1066,14 @@ func buildTooltip(uptime time.Duration, st winbridge.TunnelStats, settings winbr
 	}
 	// Если рукопожатия не было дольше 3 минут — связь с сервером потеряна. А
 	// если сеть есть, но релеи по ней молчат, — так и сказать: туннель тут ни
-	// при чём, ждём ответа релеев. До первого рукопожатия — только
-	// подключение, как и в окне состояния: у него свой срок.
-	switch {
-	case st.LastHandshake.IsZero():
-		header = "Восстановление связи…"
-	case st.RelaysSilent():
-		header = "Релеи не отвечают — ждём ответа"
-	case time.Since(st.LastHandshake) > 3*time.Minute:
-		header = "Восстановление связи…"
+	// при чём, ждём ответа релеев. Слова — те же, что в окне состояния и в
+	// меню (classifyLink).
+	switch state := classifyLink(st, time.Now()); state {
+	case linkUp:
+	case linkRelaysSilent:
+		header = state.label() + " — ждём ответа"
+	default:
+		header = state.label()
 	}
 
 	line2 := "В сети: " + formatDuration(uptime)
@@ -973,6 +1116,7 @@ func (a *App) setConnecting() {
 	a.cancelBlink()
 	systray.SetIcon(assets.IconConnecting())
 	systray.SetTooltip("Подключение…")
+	a.refreshMenuStatus()
 	a.mConnect.Disable()
 	a.mDisconnect.Enable()
 
@@ -1012,6 +1156,7 @@ func (a *App) setConnected(mgr *winbridge.Manager) bool {
 	defer a.mu.Unlock()
 	a.cancelBlink()
 	systray.SetIcon(assets.IconConnected())
+	a.iconTroubled = false
 	if settings.Mode == winbridge.ModeSOCKS {
 		addr := fmt.Sprintf("127.0.0.1:%d", settings.SocksPort)
 		systray.SetTooltip("SOCKS прокси " + addr)
@@ -1022,6 +1167,7 @@ func (a *App) setConnected(mgr *winbridge.Manager) bool {
 	}
 	a.mConnect.Disable()
 	a.mDisconnect.Enable()
+	a.refreshMenuStatusLocked()
 	return true
 }
 
@@ -1036,6 +1182,7 @@ func (a *App) setDisconnected() {
 	systray.SetTooltip("Отключено")
 	a.mConnect.Enable()
 	a.mDisconnect.Disable()
+	a.refreshMenuStatusLocked()
 	go Notify("VPN", "Отключено", niifInfo)
 }
 

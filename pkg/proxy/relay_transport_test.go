@@ -235,7 +235,8 @@ func TestATCPAllocateGivesItsSlotUpPastTheHeadStart(t *testing.T) {
 	t.Cleanup(func() { relayTCPAllocateTimeout = prev })
 	hole := listenTCPRelay(t)
 	silentTCPRelay(hole)
-	if n := len(allocSemaphore); n != 0 {
+	slots := allocSlotsFor(hole.Addr().String())
+	if n := len(slots); n != 0 {
 		t.Fatalf("%d Allocate slot(s) taken before the test", n)
 	}
 
@@ -245,9 +246,9 @@ func TestATCPAllocateGivesItsSlotUpPastTheHeadStart(t *testing.T) {
 			WorkerGroupConfig{UseUDP: false}, dialOpts{})
 		done <- err
 	}()
-	waitFor(t, "the Allocate to take its slot", 2*time.Second, func() bool { return len(allocSemaphore) == 1 })
+	waitFor(t, "the Allocate to take its slot", 2*time.Second, func() bool { return len(slots) == 1 })
 	time.Sleep(relayHeadStart + 300*time.Millisecond)
-	if n := len(allocSemaphore); n != 0 {
+	if n := len(slots); n != 0 {
 		t.Fatalf("an Allocate past its head start still holds %d slot(s)", n)
 	}
 	select {
@@ -258,7 +259,7 @@ func TestATCPAllocateGivesItsSlotUpPastTheHeadStart(t *testing.T) {
 	if err := <-done; !errors.Is(err, errAllocateSilent) {
 		t.Fatalf("the silent Allocate ended with %v, want its own deadline", err)
 	}
-	if n := len(allocSemaphore); n != 0 {
+	if n := len(slots); n != 0 {
 		t.Fatalf("%d slot(s) left taken after the Allocate ended", n)
 	}
 }

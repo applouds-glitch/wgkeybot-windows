@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wgkeybot/windows/pkg/subscription"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
@@ -30,7 +31,9 @@ const (
 type dashboardSnapshot struct {
 	status, hint, config, configNote, received, sent, total, session string
 	busy, canConnect, canDisconnect, refreshing, checkingUpdate      bool
-	settings                                                         winbridge.AppSettings
+	// switching — подключение или отключение идёт: режим сейчас не сменить.
+	switching bool
+	settings  winbridge.AppSettings
 }
 
 func (a *App) loadConfigInfo() {
@@ -54,6 +57,7 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 	s := dashboardSnapshot{settings: a.settings, busy: a.manager != nil || a.connecting || a.disconnecting,
 		canDisconnect: a.cancel != nil, refreshing: a.refreshing.Load(), checkingUpdate: a.checkingUpdate.Load()}
 	s.canConnect = !s.busy && !s.refreshing && a.savedConfig != nil
+	s.switching = a.connecting || a.disconnecting
 	s.status = "Отключено"
 	s.hint = "VPN направляет системный трафик по маршрутам конфига."
 	if a.settings.Mode == winbridge.ModeSOCKS {
@@ -66,16 +70,18 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 		s.status = "Подключение…"
 	} else if a.manager != nil && a.stats.Connected {
 		s.status = "Подключено"
-		switch {
-		case a.stats.LastHandshake.IsZero():
-			s.status = "Ожидание ответа WireGuard…"
-		case a.stats.RelaysSilent():
+		switch state := classifyLink(a.stats, time.Now()); state {
+		case linkUp:
+		case linkOtherDevice:
+			s.status = state.label()
+			s.hint = winbridge.PeerConflictText
+		case linkRelaysSilent:
 			// Сеть есть, а релеи по ней молчат: виновата сеть до релеев, не
 			// туннель (winbridge.TunnelStats.RelaysSilent).
-			s.status = "Релеи не отвечают"
+			s.status = state.label()
 			s.hint = "Сеть подключена, но релеи по ней не отвечают. Продолжаем попытки — подключимся, как только ответят."
-		case time.Since(a.stats.LastHandshake) > 3*time.Minute:
-			s.status = "Восстановление связи…"
+		default:
+			s.status = state.label()
 		}
 		s.session = "В сети: " + formatDuration(time.Since(a.connectedAt)) + " · трафик текущего соединения"
 	} else if a.stats.RxBytes != 0 || a.stats.TxBytes != 0 {
@@ -107,8 +113,25 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 		}
 		s.config = fmt.Sprintf("Сервер: %s\r\nАдрес: %s\r\nDNS: %s · MTU: %d\r\nМаршруты: %s",
 			endpoint, strings.Join(cfg.Address, ", "), strings.Join(cfg.DNS, ", "), cfg.MTU, strings.Join(cfg.AllowedIPs, ", "))
+		var checked []string
 		if !a.settings.LastRefresh.IsZero() {
-			s.config += "\r\nПроверен: " + a.settings.LastRefresh.Local().Format("02.01.2006 15:04")
+			checked = append(checked, "Проверен: "+a.settings.LastRefresh.Local().Format("02.01.2006 15:04"))
+		}
+		// Срок подписки, как его выдал сервер при импорте и последнем
+		// обновлении (Android 801d3777): на одной строке с проверкой, чтобы
+		// блок не вырос.
+		if line := subscription.Line(a.settings.SubscriptionExpiresAt, time.Now(), time.Local); line != "" {
+			checked = append(checked, line)
+		}
+		// Вход в VK (vkaccount.go): без него с 2026-12-02 не подключиться.
+		// По сохранённому полю, без DPAPI на каждом опросе окна.
+		if a.settings.VKAccount != "" {
+			checked = append(checked, "Вход в VK выполнен")
+		} else {
+			checked = append(checked, "Нет входа в VK")
+		}
+		if len(checked) > 0 {
+			s.config += "\r\n" + strings.Join(checked, " · ")
 		}
 	}
 	return s
@@ -205,8 +228,10 @@ func (a *App) runDashboard() {
 		session.setText(s.session)
 		vpn.check(s.settings.Mode == winbridge.ModeVPN)
 		socks.check(s.settings.Mode == winbridge.ModeSOCKS)
-		vpn.enable(!s.busy)
-		socks.enable(!s.busy)
+		// Поднятый туннель режим меняет на ходу (switchMode); идущее
+		// подключение или отключение — нет.
+		vpn.enable(!s.switching)
+		socks.enable(!s.switching)
 		connect.enable(s.canConnect)
 		disconnect.enable(s.canDisconnect)
 		importButton.enable(!s.refreshing)

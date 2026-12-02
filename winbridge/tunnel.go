@@ -139,9 +139,10 @@ func (m *Manager) SetMode(mode Mode, socksPort int) {
 }
 
 // Connect запускает тоннель: TURN-прокси → WireGuard → маршруты.
-// terminalConnectError — отказ Connect, который повтор не исправит: VK-авторизация
-// устарела, звонок мёртв, TURN-прокси сдался, капча не решена, в конфиге нет
-// TURN. Реконнект watchdog'а на нём останавливается, а не повторяет попытку.
+// terminalConnectError — отказ Connect, который повтор не исправит: VK требует
+// вход в аккаунт или не принимает его, звонок мёртв, TURN-прокси сдался, капча
+// не решена, в конфиге нет TURN. Реконнект watchdog'а на нём останавливается, а
+// не повторяет попытку.
 type terminalConnectError struct{ err error }
 
 func (e *terminalConnectError) Error() string { return e.err.Error() }
@@ -182,6 +183,28 @@ func relaysCarryNothing(overTCP bool) error {
 	}
 	return errRelaysCarryNothingUDP
 }
+
+// errCallRequiresAuth — VK не пускает в звонок без входа в аккаунт VK
+// (vkaccount.go; с 2026-12-02 анонимно — ни в один звонок): лечит вход в VK.
+// errCallUnavailable — звонок мёртв или ссылка неверна: лечит только новый
+// конфиг.
+var (
+	errCallRequiresAuth = errors.New(msgCallRequiresAuth)
+	errCallUnavailable  = errors.New(msgCallUnavailable)
+)
+
+// NeedsFreshConfig сообщает, что Connect упёрся в ссылку на звонок VK, которую
+// исправит только новый конфиг с сервера (CALL_UNAVAILABLE): трей предлагает
+// обновить его сразу. CALL_REQUIRES_AUTH до 2026-12-02 тоже лечился новым
+// конфигом, теперь — входом в VK (NeedsVKSignIn).
+func NeedsFreshConfig(err error) bool {
+	return errors.Is(err, errCallUnavailable)
+}
+
+// SuggestsRelayTCP сообщает, что релеи по UDP отвечали, а данные через них не
+// шли — сеть, где помогает TCP до релеев (errRelaysCarryNothingUDP): трей
+// предлагает переключиться и подключиться снова.
+func SuggestsRelayTCP(err error) bool { return errors.Is(err, errRelaysCarryNothingUDP) }
 
 // IsRelaysCarryNothing сообщает, что релеи отвечали, а данные через них не шли.
 func IsRelaysCarryNothing(err error) bool {
@@ -334,11 +357,15 @@ func (m *Manager) Connect(ctx context.Context) error {
 			t.SolveCaptcha(token)
 			// Continue loop: pkg/proxy may request another captcha (next solve mode).
 		case proxy.ReadyStatusAuthRequired:
-			return terminal(errors.New(msgCallRequiresAuth))
+			return terminal(errCallRequiresAuth)
+		case proxy.ReadyStatusVKAccountRejected:
+			return terminal(errVKAccountRejected)
+		case proxy.ReadyStatusVKAccountBanned:
+			return terminal(errVKAccountBanned)
 		case proxy.ReadyStatusCallUnavailable:
-			return terminal(errors.New(msgCallUnavailable))
+			return terminal(errCallUnavailable)
 		case proxy.ReadyStatusTurnFatal:
-			return terminal(fmt.Errorf(msgTurnFatal, t.TurnFatalReason()))
+			return terminal(TurnFatalError(t.TurnFatalReason()))
 		case proxy.ReadyStatusVKUnreachable:
 			return errVKUnreachable
 		case proxy.ReadyStatusRelaysCarryNothing:
@@ -447,13 +474,13 @@ func (m *Manager) Connect(ctx context.Context) error {
 }
 
 // Тексты отказов TURN-прокси — одни и те же при подключении и при перезапуске
-// транспорта (tray.turnFatalMessage узнаёт терминальные по маркерам).
-// msgVKUnreachable и msgRelaysCarryNothing* — не терминальные.
+// транспорта (TurnFatalError узнаёт терминальные по маркерам). Отказы, которые
+// лечит вход в VK, — в vkaccount.go. msgVKUnreachable и msgRelaysCarryNothing*
+// — не терминальные.
 const (
-	msgCallRequiresAuth = "VK авторизация устарела (CALL_REQUIRES_AUTH) — обновите конфиг через «Импорт токена...»"
-	msgCallUnavailable  = "VK-звонок завершён/удалён или ссылка недействительна (CALL_UNAVAILABLE) — получите новую ссылку и обновите конфиг"
-	msgTurnFatal        = "TURN недоступен: %s — попробуйте позже или обновите конфиг"
-	msgVKUnreachable    = "VK не отвечает через эту сеть — подключиться не получится. Проверьте, есть ли интернет (вход в сеть Wi-Fi через браузер, оплата у провайдера), или попробуйте другую сеть"
+	msgCallUnavailable = "VK-звонок завершён/удалён или ссылка недействительна (CALL_UNAVAILABLE) — получите новую ссылку и обновите конфиг"
+	msgTurnFatal       = "TURN недоступен: %s — попробуйте позже или обновите конфиг"
+	msgVKUnreachable   = "VK не отвечает через эту сеть — подключиться не получится. Проверьте, есть ли интернет (вход в сеть Wi-Fi через браузер, оплата у провайдера), или попробуйте другую сеть"
 
 	msgRelaysCarryNothingUDP = "Релеи VK отвечают, но данные через них не доходят. Если это мобильная сеть или раздача с телефона (например, Ростелеком), выберите в меню «Транспорт до релеев» → TCP и подключитесь снова"
 	msgRelaysCarryNothingTCP = "Релеи VK отвечают, но сервер через них не отвечает — попробуйте позже или обновите конфиг"
@@ -522,11 +549,15 @@ func (m *Manager) awaitTransport(ctx context.Context, t *proxy.Tunnel) error {
 		case proxy.ReadyStatusOK:
 			return nil
 		case proxy.ReadyStatusAuthRequired:
-			return terminal(errors.New(msgCallRequiresAuth))
+			return terminal(errCallRequiresAuth)
+		case proxy.ReadyStatusVKAccountRejected:
+			return terminal(errVKAccountRejected)
+		case proxy.ReadyStatusVKAccountBanned:
+			return terminal(errVKAccountBanned)
 		case proxy.ReadyStatusCallUnavailable:
-			return terminal(errors.New(msgCallUnavailable))
+			return terminal(errCallUnavailable)
 		case proxy.ReadyStatusTurnFatal:
-			return terminal(fmt.Errorf(msgTurnFatal, t.TurnFatalReason()))
+			return terminal(TurnFatalError(t.TurnFatalReason()))
 		case proxy.ReadyStatusVKUnreachable:
 			// Под живым туннелем сеть может вернуться: следующий шаг watchdog'а
 			// решает, как для любого перезапуска, который не поднялся.
@@ -596,6 +627,10 @@ type TunnelStats struct {
 	// пути, которую нашли сами потоки (proxy.Tunnel.PathSilence); ноль, пока
 	// её нет.
 	PathSilent time.Duration
+	// PeerConflict — сколько этот конфиг выглядит поднятым ещё на одном
+	// устройстве (proxy.Tunnel.PeerConflict): сервер отвечает на рукопожатие
+	// сразу и снова замолкает, раз за разом. Ноль, пока не выглядит.
+	PeerConflict time.Duration
 }
 
 // RelaysSilentShown — сколько путь должен молчать, чтобы трей сказал «Релеи не
@@ -610,6 +645,19 @@ const RelaysSilentShown = 10 * time.Second
 // виноват туннель, а не сеть, которая не доходила до релеев.
 func (st TunnelStats) RelaysSilent() bool { return st.PathSilent >= RelaysSilentShown }
 
+// OnAnotherDevice сообщает, что конфиг, похоже, подключён ещё на одном
+// устройстве: один ключ WireGuard — одно устройство, и рукопожатия двух
+// перехватывают сессию друг у друга (Android eb1074c7). Вернуть её отсюда
+// нельзя — только сказать пользователю.
+func (st TunnelStats) OnAnotherDevice() bool { return st.PeerConflict > 0 }
+
+// PeerConflictTitle и PeerConflictText — уведомление о втором устройстве на
+// том же конфиге, слово в слово как у Android.
+const (
+	PeerConflictTitle = "Конфиг подключён на другом устройстве"
+	PeerConflictText  = "Этот же конфиг сейчас подключён на другом устройстве, поэтому соединение обрывается у обоих: один конфиг работает только на одном устройстве. Отключите VPN на другом устройстве или получите для него отдельный конфиг в боте."
+)
+
 // Stats возвращает текущую статистику туннеля.
 func (m *Manager) Stats() TunnelStats {
 	m.mu.Lock()
@@ -621,10 +669,11 @@ func (m *Manager) Stats() TunnelStats {
 
 	uapi, err := m.tunnel.IpcGet()
 	if err != nil {
-		return TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence()}
+		return TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence(), PeerConflict: m.tunnel.PeerConflict()}
 	}
 	st := parseWGStats(uapi)
 	st.PathSilent = m.tunnel.PathSilence()
+	st.PeerConflict = m.tunnel.PeerConflict()
 	return st
 }
 
