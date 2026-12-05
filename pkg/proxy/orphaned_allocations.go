@@ -125,7 +125,7 @@ func releaseSettleRetry() time.Duration {
 }
 
 type relayIdentity struct {
-	user  string // TURN username: one VK identity
+	user  string // TURN username: one credential; VK's quota counts its account (vkAccountOf)
 	relay string // TURN server address
 }
 
@@ -378,6 +378,34 @@ func orphanLiveAllocations(now time.Time) {
 	for _, m := range marked {
 		turnLog("[QUOTA] the network is gone with %d allocation(s) on %s (creds %s) — orphaned for %v",
 			m.count, m.key.relay, credsTag(m.key.user), orphanedAllocationLifetime)
+	}
+}
+
+// noteCredsFromEarlierProcess takes user, a credential of our server's read
+// back from disk (server_creds_store.go), as one with ghosts on every one of
+// relays: the process that fetched it may have died with its allocations up,
+// and nothing says how many, on which relays or how long ago. Each relay is
+// marked crowded — counted as orphanSteerAt ghosts, half the quota — for the
+// whole allocation lifetime from now, under the rules a lost network applies to
+// the allocations it strands (orphanLocked): a mark already in force only
+// grows. And the credential counts as one allocations were accepted on, so that
+// a 486 on it is its own quota, not a relay refusing fresh credentials
+// (quota_breaker.go) — and, our server's, one that does not cost another
+// credential (server_creds_quota.go).
+//
+// With every relay of the credential crowded the dial order stands as it is
+// (assignRelaysAround): there is nowhere better to go. The marks keep the book
+// honest meanwhile — a 486 beside an orphan mark is never read as our own
+// release settling (settlingQuotaError).
+//
+// Port of Android's (turn_creds_store.go's GHOSTS), for the server's
+// credentials alone: VK's are not kept on disk on Windows.
+func noteCredsFromEarlierProcess(user string, relays []string, now time.Time) {
+	allocationBook.Lock()
+	defer allocationBook.Unlock()
+	allocationBook.succeeded[user] = true
+	for _, relay := range relays {
+		orphanLocked(relayIdentity{user: user, relay: relay}, now, orphanSteerAt)
 	}
 }
 

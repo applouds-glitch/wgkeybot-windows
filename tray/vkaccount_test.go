@@ -3,9 +3,14 @@
 package tray
 
 import (
+	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/wgkeybot/windows/pkg/expert"
+	"github.com/wgkeybot/windows/pkg/vkaccount"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
@@ -39,5 +44,161 @@ func TestTurnFatalNamesTheVKSignIn(t *testing.T) {
 	}
 	if msg := turnFatalMessage("dial tcp: i/o timeout"); strings.Contains(msg, "dial") {
 		t.Errorf("a raw reason reached the balloon: %q", msg)
+	}
+}
+
+// Свой звонок VK (winbridge/vkowncall.go, Android 6491722d). Тесты не пишут
+// settings.json: хранилище звонка — в памяти, а не настройки трея.
+
+const testVKCookie = "remixsid=1_abc; p=xyz"
+
+// memoryOwnCalls — хранилище звонка в памяти вместо настроек трея; load, если
+// задан, держит чтение (а с ним и очередь звонков) до своего возврата.
+type memoryOwnCalls struct {
+	mu    sync.Mutex
+	call  winbridge.VKOwnCall
+	saves int
+	load  func()
+}
+
+func (m *memoryOwnCalls) LoadVKOwnCall() winbridge.VKOwnCall {
+	if m.load != nil {
+		m.load()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.call
+}
+
+func (m *memoryOwnCalls) SaveVKOwnCall(c winbridge.VKOwnCall) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.call = c
+	m.saves++
+	return true
+}
+
+func checkedOwnCall() winbridge.VKOwnCall {
+	return winbridge.VKOwnCall{Link: "https://vk.com/call/join/SecretHash", User: "u", SignIn: vkaccount.SignInTag(testVKCookie)}
+}
+
+// Ссылка пускает в звонок кого угодно: в settings.json она только под DPAPI, и
+// нулевой звонок поле стирает.
+func TestOwnVKCallKeptUnderDPAPI(t *testing.T) {
+	var s winbridge.AppSettings
+	call := checkedOwnCall()
+	if err := s.SetVKOwnCall(call); err != nil {
+		t.Fatal(err)
+	}
+	if s.VKOwnCall == "" || strings.Contains(s.VKOwnCall, "SecretHash") {
+		t.Fatalf("stored as %q", s.VKOwnCall)
+	}
+	if got := s.StoredVKOwnCall(); got != call {
+		t.Fatalf("read back %+v", got)
+	}
+	if err := s.SetVKOwnCall(winbridge.VKOwnCall{}); err != nil || s.VKOwnCall != "" || s.StoredVKOwnCall() != (winbridge.VKOwnCall{}) {
+		t.Fatalf("not forgotten: %q, %v", s.VKOwnCall, err)
+	}
+}
+
+// Звонок, сверенный при этом входе, берётся как есть: ни VK, ни записи.
+func TestOwnVKCallOfThisSignInGoesWithoutVK(t *testing.T) {
+	store := &memoryOwnCalls{call: checkedOwnCall()}
+	got, ok := winbridge.EnsureVKOwnCall(context.Background(), store, " "+testVKCookie+" ", "")
+	if !ok || got != checkedOwnCall() || store.saves != 0 {
+		t.Fatalf("got %+v ok=%v saves=%d", got, ok, store.saves)
+	}
+	if _, ok := winbridge.EnsureVKOwnCall(context.Background(), store, "", ""); ok {
+		t.Fatal("a call without a sign-in")
+	}
+}
+
+// По одному за раз: подключение ждёт звонок, который заводится после входа, —
+// а «Отключить» (отмена ctx) это ожидание прерывает.
+func TestOwnVKCallWaitsForTheOneInFlight(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	first := &memoryOwnCalls{call: checkedOwnCall(), load: func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}}
+	done := make(chan bool)
+	go func() {
+		_, ok := winbridge.EnsureVKOwnCall(context.Background(), first, testVKCookie, "")
+		done <- ok
+	}()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	second := &memoryOwnCalls{call: checkedOwnCall()}
+	if _, ok := winbridge.EnsureVKOwnCall(ctx, second, testVKCookie, ""); ok {
+		t.Fatal("went past the call in flight")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("the call in flight failed")
+	}
+}
+
+// Свои ссылки режима эксперта важнее своего звонка: их пользователь задал сам.
+// Режим без ссылок (только MTU) звонку не мешает.
+func TestExpertLinksStandBeforeTheOwnVKCall(t *testing.T) {
+	const link = "https://vk.com/call/join/MineHash123"
+	for _, tc := range []struct {
+		name string
+		e    expert.Settings
+		own  bool
+	}{
+		{"expert off", expert.Settings{VKLinks: link}, true},
+		{"expert links", expert.Settings{Enabled: true, VKLinks: link}, false},
+		{"expert MTU only", expert.Settings{Enabled: true, MTU: 1280}, true},
+	} {
+		var s winbridge.AppSettings
+		if err := s.SetExpertSettings(tc.e); err != nil {
+			t.Fatal(err)
+		}
+		if got := winbridge.NewManager(&winbridge.TunnelConfig{}).UseVKOwnCall(&memoryOwnCalls{}, s); got != tc.own {
+			t.Errorf("%s: own call %v, want %v", tc.name, got, tc.own)
+		}
+	}
+}
+
+// Выход стирает и сессию, и браузер входа; свой звонок остаётся, как на
+// Android: вход снова в тот же аккаунт его оставит.
+func TestVKSignOutForgetsTheBrowserButNotTheCall(t *testing.T) {
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+	var s winbridge.AppSettings
+	if err := s.SetVKAccount(testVKCookie, " "+ua+" "); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetVKOwnCall(checkedOwnCall()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := winbridge.ApplyVKAccount(&winbridge.TunnelConfig{}, s)
+	if cfg.TURN.VKAccount != testVKCookie || cfg.TURN.VKAccountUA != ua {
+		t.Fatalf("signed in: %q / %q", cfg.TURN.VKAccount, cfg.TURN.VKAccountUA)
+	}
+	if err := s.SetVKAccount("", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg = winbridge.ApplyVKAccount(&winbridge.TunnelConfig{}, s)
+	if s.VKAccountUA != "" || cfg.TURN.VKAccount != "" || cfg.TURN.VKAccountUA != "" {
+		t.Fatalf("signed out: %q / %q / %q", s.VKAccountUA, cfg.TURN.VKAccount, cfg.TURN.VKAccountUA)
+	}
+	if s.StoredVKOwnCall().Link == "" {
+		t.Fatal("the own call went with the sign-out")
+	}
+}
+
+// Кончившийся свой звонок — не «обновите конфиг» и не вход, а причина TURN
+// fatal с его текстом — та же CALL_UNAVAILABLE, что трей узнаёт посреди сессии.
+func TestOwnVKCallEndedIsNotAStaleConfig(t *testing.T) {
+	err := winbridge.ErrOwnVKCallEnded
+	if winbridge.NeedsFreshConfig(err) || winbridge.NeedsVKSignIn(err) {
+		t.Fatal("the own call's end asks for a config or a sign-in")
+	}
+	if !winbridge.NeedsFreshConfig(winbridge.TurnFatalError(err.Error())) {
+		t.Fatal("its text lost the CALL_UNAVAILABLE marker")
 	}
 }

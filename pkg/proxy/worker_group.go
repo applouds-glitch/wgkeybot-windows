@@ -188,7 +188,8 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 		}
 	}
 
-	defer leaveTheDark(s) // dark_scout.go
+	defer leaveTheDark(s)  // dark_scout.go
+	defer leavePeerLine(s) // peer_silence.go
 	var st workerBackoff
 	credFailStreak := 0 // consecutive credential fetches that failed for any reason
 	// The credential that has had its one more try after a 486 beside a relay
@@ -206,7 +207,9 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 		// Fetch credentials via the shared cache. A cache hit is cheap (no VK
 		// call); on a miss the per-slot lock single-flights the fetch so the
 		// group's workers don't stampede VK, and the fetch takes vkSemaphore
-		// itself (getCredsCached).
+		// itself (getCredsCached). A failed fetch is single-flighted too: until
+		// the slot's next trip is due, the group's workers get its error back
+		// (credFailure).
 		user, pass, addrs, err := fetchCreds(ctx, cfg.Link, cfg.GroupID)
 		if err != nil {
 			releaseNetworkPermit(permit)
@@ -229,7 +232,9 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 			}
 
 			credFailStreak++
+			streak := credFailStreak
 			var wait time.Duration
+			var failed *slotFetchError
 			switch {
 			case errors.Is(err, errCaptchaUnsolved), errors.Is(err, errCaptchaLockout):
 				// Either this worker just lost the solve ladder, or another one did
@@ -248,15 +253,37 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 				if wait < 5*time.Second {
 					wait = 5 * time.Second
 				}
+			case errors.As(err, &failed):
+				// Everything else (VK rate limit, HTTP failure, a transient 5xx, an
+				// error nobody has classified yet) is assumed recoverable, so the
+				// worker keeps retrying — on the backoff its slot keeps for the
+				// whole group, not on one of its own. With a streak per worker,
+				// every worker of the group went to VK for itself: the slot's lock
+				// single-flighted the fetch, but not its failure, so each worker
+				// that had waited on it made its own trip as soon as it got the
+				// lock. Android, a Pixel signed in to a VK account, 2026-12-03, ten
+				// streams in one group and an unclassified OK join error: 34 joins
+				// as the account in 30 s. Now the slot remembers the failure, the
+				// group waits for its next trip together, and the worker that gets
+				// the lock then makes it for all of them (credFailure).
+				streak, wait = failed.streak, time.Until(failed.retryAt)
 			default:
-				// Everything else (VK rate limit, HTTP failure, a transient 5xx) is
-				// assumed recoverable, so the worker keeps retrying — but on a
-				// backoff, not a fixed 30s forever.
+				// A failure the slot does not remember: a credential with no usable
+				// relay in it (fetchCreds' checks, after a cache hit), or a fetch
+				// that failed with no network, which came back in between. The
+				// worker's own backoff, as before.
 				wait = credRetryDelay(credFailStreak)
 			}
 
-			turnLog("[WORKER %d] Credential error (streak %d, captcha %d/%d): %v — retry in %v",
-				s.id, credFailStreak, captchaFailureStreak(), maxCaptchaFailStreak, err, wait.Round(time.Second))
+			if failed != nil && failed.shared {
+				// Not an error of this worker's: the group's fetch has said it
+				// already, in full.
+				turnLog("[WORKER %d] Credential error of the group's fetch %v ago (streak %d) — retry in %v",
+					s.id, time.Since(failed.failedAt).Round(time.Second), streak, wait.Round(time.Second))
+			} else {
+				turnLog("[WORKER %d] Credential error (streak %d, captcha %d/%d): %v — retry in %v",
+					s.id, streak, captchaFailureStreak(), maxCaptchaFailStreak, err, wait.Round(time.Second))
+			}
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
@@ -295,6 +322,28 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 			continue
 		}
 
+		// The same for a server silent behind relays that answer
+		// (peer_silence.go): a scout turn lost meanwhile waits again, and a
+		// worker back from its wait while the server is known to be silent waits
+		// in line instead of taking another allocation.
+		peerAtStart := peerSilenceEpoch()
+		peerScout := st.peerScouting
+		st.peerScouting = false
+		parkForPeer := false
+		if peerScout {
+			parkForPeer = !peerScoutDials(s, time.Now())
+		} else if !scouted && peerSilenceHolds(peerAtStart) {
+			turnLog("[WORKER %d] the server is silent behind the relays — waiting in line instead of allocating", s.id)
+			parkForPeer = true
+		}
+		if parkForPeer {
+			releaseNetworkPermit(permit)
+			if s.parkWhilePeerSilent(ctx, peerAtStart, &st) {
+				return
+			}
+			continue
+		}
+
 		// Where this stream runs: its own relay, round-robin by stream ID over
 		// the relays with no verdict against them, with the relays still
 		// holding our orphaned allocations for this credential moved last
@@ -322,8 +371,15 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 		proven := nextPathProof()
 		ownProofs := s.pathProofs.Load()
 		heardAtStart := relayHeardMark() // dark_scout.go
+		s.peerSilentBehind.Store(nil)
 		runErr := s.runWithCreds(attempt.ctx, user, pass, ordered, cfg)
 		sessionDur := time.Since(start)
+		if behind := s.peerSilentBehind.Swap(nil); behind != nil {
+			notePeerSilentBehind(*behind, peerAtStart, time.Now())
+		}
+		if peerScout {
+			peerScoutDone(s, start, time.Now())
+		}
 		if s.pathProofs.Load() != ownProofs {
 			// The session got through: only a proof made after it came down
 			// says the path is back since.
@@ -408,9 +464,18 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 				s.id, quota, silent)
 		}
 		// Unless it is a 486 the breaker holds minting against: a relay refusing
-		// fresh credentials is not cured by another one (quota_breaker.go).
+		// fresh credentials is not cured by another one (quota_breaker.go). Nor a
+		// 486 on our server's credential from relays that hold our own
+		// allocations on its account: that quota frees itself, and the server
+		// gives a device few credentials a day (server_creds_quota.go). Either
+		// way the credential stays current, and the worker sits out the quota
+		// cooldown below.
 		if !graced && classifyCredError(runErr) && !quotaRefusalPausesMinting(runErr, cfg.GroupID, user, time.Now()) {
-			refreshGroupCreds(cfg.GroupID, user)
+			if why, keep := keepServerCredsOnQuota(runErr, user, ordered, time.Now()); keep {
+				noteServerCredsKept(s.id, user, why, time.Now())
+			} else {
+				refreshGroupCreds(cfg.GroupID, user)
+			}
 		}
 
 		// A session that stayed up for a while was healthy; treat its drop as a
@@ -482,6 +547,20 @@ func runWorker(ctx context.Context, cfg WorkerGroupConfig, s *stream, stagger ti
 				retryDelay = quotaCooldown()
 			}
 		}
+		// A handshake failed behind relays that answer while the server is
+		// silent behind them: no redial at all until it answers, but the
+		// scout's (peer_silence.go). Each redial would be another allocation
+		// that cannot carry anything. (A 486's cooldown, which Android keeps
+		// out of this, is no handshake failure.)
+		if errors.Is(runErr, errDataPlaneHandshake) {
+			if silent, why := findsPeerSilent(cfg.PeerAddr.String(), len(addrs), peerAtStart, start, time.Now()); silent {
+				turnLog("[WORKER %d] Error (streak %d): %v → parked: %s", s.id, st.failStreak, runErr, why)
+				if s.parkWhilePeerSilent(ctx, peerAtStart, &st) {
+					return
+				}
+				continue
+			}
+		}
 		// Into a path that is dark still, no redial at all until it is back (but
 		// the scout's, dark_scout.go); and out of one, a delay the dark earned
 		// does not outlast it (below).
@@ -533,15 +612,22 @@ const (
 	// fetchVkCreds spaces the token chains themselves, so two workers no longer
 	// run a full ladder each in the same round.
 	maxCaptchaFailStreak = 5
-	// credRetryBase is the first backoff after a failed credential fetch, and
-	// credRetryMax caps the exponential growth.
-	credRetryBase = 30 * time.Second
-	credRetryMax  = 5 * time.Minute
+)
+
+// credRetryBase is the first backoff after a failed credential fetch,
+// credRetryMax caps the exponential growth, and up to credRetryJitter is added
+// on top. Variables only so the tests can shrink them.
+var (
+	credRetryBase   = 30 * time.Second
+	credRetryMax    = 5 * time.Minute
+	credRetryJitter = 5 * time.Second
 )
 
 // credRetryDelay returns the jittered backoff before retrying a credential fetch
 // that failed for a recoverable reason: 30s, 1m, 2m, 4m, then 5m. A flat 30s
-// forever kept a permanently broken group hitting VK 120 times an hour.
+// forever kept a permanently broken group hitting VK 120 times an hour. It is
+// the slot's backoff, shared by the group's workers (credFailure), not each
+// worker's own.
 func credRetryDelay(streak int) time.Duration {
 	if streak < 1 {
 		streak = 1
@@ -550,14 +636,19 @@ func credRetryDelay(streak int) time.Duration {
 	if d > credRetryMax {
 		d = credRetryMax
 	}
-	return d + time.Duration(rand.Intn(5000))*time.Millisecond
+	if credRetryJitter > 0 {
+		d += time.Duration(rand.Int63n(int64(credRetryJitter)))
+	}
+	return d
 }
 
 // isTerminalCredError reports whether a credential failure is one that no retry
 // can fix: the VK call has ended or the join link is invalid (CALL_UNAVAILABLE),
-// or the call refuses anonymous joins (CALL_REQUIRES_AUTH).
+// the call refuses anonymous joins (CALL_REQUIRES_AUTH), or our server will not
+// serve the app's session — its subscription ran out mid-session
+// (SERVER_CREDS_UNAUTHORIZED).
 func isTerminalCredError(err error) bool {
-	return isCallUnavailable(err) || errors.Is(err, errCallRequiresAuth)
+	return isCallUnavailable(err) || errors.Is(err, errCallRequiresAuth) || errors.Is(err, errServerCredsUnauthorized)
 }
 
 // workerWait is a wait a worker goes into before its next attempt.
@@ -598,6 +689,9 @@ type workerBackoff struct {
 	// scouting: the next attempt is this worker's turn to dial a dark path
 	// (dark_scout.go).
 	scouting bool
+	// peerScouting: the next attempt is this worker's turn to dial while the
+	// peer is silent behind the relays (peer_silence.go).
+	peerScouting bool
 }
 
 // reset ends the streak: the next failure starts a new one, on any relay.

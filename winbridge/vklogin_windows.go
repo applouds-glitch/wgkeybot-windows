@@ -11,6 +11,7 @@ import (
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
+	"github.com/wgkeybot/windows/pkg/proxy"
 	"github.com/wgkeybot/windows/pkg/vkaccount"
 )
 
@@ -19,7 +20,10 @@ import (
 // приложения VK, QR-код, капча — всё, что VK спросит, — между пользователем и
 // VK. Приложение только смотрит в хранилище кук WebView2 и забирает сессию,
 // когда в нём есть обе куки (они HttpOnly: странице не видны, браузеру —
-// да, см. webview2_com_windows.go).
+// да, см. webview2_com_windows.go). С ними — User-Agent страницы
+// (navigator.userAgent, как iOS): с ним прокси делает всё от имени аккаунта,
+// чтобы VK видел одно устройство, а не вход с одного и сессию с другого
+// (Android 09d1cd83, 3d04f022).
 //
 // Windows: у окна свой каталог данных WebView2 (vkLoginDataDir), не общий с
 // окном капчи, — Android для того же чистит единственное хранилище кук
@@ -75,10 +79,12 @@ func ForgetVKSignInData() {
 }
 
 // SignInToVK открывает страницу входа VK и ждёт, пока пользователь войдёт:
-// возвращает Cookie-заголовок сессии («remixsid=…; p=…»), ErrVKSignInCancelled,
-// если окно закрыли, ctx.Err() при отмене или ErrNoWebView2. Блокирует до
-// закрытия окна; одно окно за раз — следит вызывающий.
-func SignInToVK(ctx context.Context) (string, error) {
+// возвращает Cookie-заголовок сессии («remixsid=…; p=…») и User-Agent окна, с
+// которого VK видел вход ("" — страница его не сказала),
+// ErrVKSignInCancelled, если окно закрыли, ctx.Err() при отмене или
+// ErrNoWebView2. Блокирует до закрытия окна; одно окно за раз — следит
+// вызывающий.
+func SignInToVK(ctx context.Context) (cookie, userAgent string, err error) {
 	dir := vkLoginDataDir()
 	if err := os.RemoveAll(dir); err != nil {
 		// Занят прошлым окном, которое ещё закрывается: этому — свежий рядом.
@@ -88,17 +94,21 @@ func SignInToVK(ctx context.Context) (string, error) {
 	}
 	defer ForgetVKSignInData()
 
-	header, ok := showVKLoginWindow(ctx, dir)
+	header, ua, ok := showVKLoginWindow(ctx, dir)
 	switch {
 	case !ok:
-		return "", ErrNoWebView2
+		return "", "", ErrNoWebView2
 	case header != "":
-		log.Printf("[VK Login] VK sign-in complete — session taken from the WebView2 cookie store")
-		return header, nil
+		browser := "the sign-in browser unknown"
+		if ua != "" {
+			browser = "sign-in browser UA #" + proxy.VKUserAgentTag(ua)
+		}
+		log.Printf("[VK Login] VK sign-in complete — session taken from the WebView2 cookie store (%s)", browser)
+		return header, ua, nil
 	case ctx.Err() != nil:
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	default:
-		return "", ErrVKSignInCancelled
+		return "", "", ErrVKSignInCancelled
 	}
 }
 
@@ -115,14 +125,14 @@ func removeLater(dir string) {
 
 // showVKLoginWindow ведёт окно входа на своём OS-потоке (WebView2 требует
 // цикл сообщений на одном потоке). ok=false — WebView2 не создался.
-func showVKLoginWindow(ctx context.Context, dataDir string) (header string, ok bool) {
+func showVKLoginWindow(ctx context.Context, dataDir string) (header, userAgent string, ok bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[VK Login] WebView2 panic: %v", r)
-			header, ok = "", false
+			header, userAgent, ok = "", "", false
 		}
 	}()
 
@@ -138,14 +148,14 @@ func showVKLoginWindow(ctx context.Context, dataDir string) (header string, ok b
 	})
 	if w == nil {
 		log.Printf("[VK Login] WebView2 unavailable")
-		return "", false
+		return "", "", false
 	}
 	wv := coreWebView2Of(w)
 	if wv == nil {
 		log.Printf("[VK Login] WebView2 cookie store unreachable (go-webview2 internals changed?)")
 		w.Destroy()
 		w.Run()
-		return "", false
+		return "", "", false
 	}
 	defer wv.release()
 
@@ -179,7 +189,19 @@ func showVKLoginWindow(ctx context.Context, dataDir string) (header string, ok b
 			}
 			if h := vkaccount.CookieHeader(cookies); h != "" {
 				done, header = true, h
-				finish()
+				// И браузер, с которого VK видел этот вход, пока страница
+				// открыта: от имени аккаунта прокси пойдёт им же (proxy
+				// vkAccountIdentity, Android 09d1cd83). Не ответил — вход всё
+				// равно сохраняется, прокси возьмёт свою идентичность.
+				if err := callDevTools(wv, "Runtime.evaluate", vkaccount.UserAgentQuery, func(ok bool, result string) {
+					if ok {
+						userAgent = vkaccount.ParseCDPUserAgent(result)
+					}
+					finish()
+				}); err != nil {
+					log.Printf("[VK Login] %v", err)
+					finish()
+				}
 			}
 		})
 		if err != nil {
@@ -209,5 +231,5 @@ func showVKLoginWindow(ctx context.Context, dataDir string) (header string, ok b
 	bringToForeground(uintptr(w.Window()))
 	w.Navigate(vkaccount.StartURL)
 	w.Run() // цикл сообщений до закрытия окна
-	return header, true
+	return header, userAgent, true
 }

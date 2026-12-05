@@ -19,7 +19,9 @@ import (
 // (remixsid, p) странице не видны — их отдаёт только браузер. CookieManager
 // WebView2 — это пять интерфейсов с асинхронным списком; DevTools Protocol
 // (CallDevToolsProtocolMethod, есть в базовом ICoreWebView2) — один обработчик
-// с JSON: Network.getCookies, Network.clearBrowserCookies. Он работает и при
+// с JSON: Network.getCookies, Network.clearBrowserCookies, а заодно
+// Runtime.evaluate — User-Agent страницы со значением в ответе, чего
+// ExecuteScript go-webview2 (Eval) не отдаёт. Он работает и при
 // выключенных DevTools (go-webview2 выключает их окну без Debug): AreDevToolsEnabled
 // касается только окна инструментов у пользователя.
 

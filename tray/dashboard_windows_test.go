@@ -68,6 +68,12 @@ func TestDashboardConfigAndTraffic(t *testing.T) {
 	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Вход в VK выполнен") || strings.Contains(s.config, "dpapi-blob") {
 		t.Errorf("VK sign-in: %q", s.config)
 	}
+	// С нашим сервером вход не нужен, и строка — о сервере.
+	a.settings.VKAccess = winbridge.VKAccessServer
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Доступ к VK: наш сервер") || strings.Contains(s.config, "Вход в VK") {
+		t.Errorf("VK access through our server: %q", s.config)
+	}
+	a.settings.VKAccess = winbridge.VKAccessUnset
 	a.stats.LastHandshake = time.Time{}
 	if got := a.dashboardSnapshot().status; got != "Ожидание ответа WireGuard…" {
 		t.Fatal(got)

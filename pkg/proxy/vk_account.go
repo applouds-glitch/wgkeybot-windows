@@ -32,8 +32,11 @@ import (
 // and OK's vchat.joinConversationByLink without an anonymToken with 457. A
 // logged-in VK user still joins. The tray signs the user in to VK in a WebView2
 // window (winbridge/vklogin_windows.go) and hands the proxy the session cookies
-// in its config (Config.VKAccount, set at every start); fetchVkCreds comes here
-// when the anonymous flow is refused.
+// in its config (Config.VKAccount, set at every start), with the User-Agent of
+// that window (Config.VKAccountUA): every request made as the account goes out
+// as the browser VK saw the sign-in from (vkAccountIdentity). fetchVkCreds
+// comes here when the anonymous flow is refused; the user's own call
+// (vk_own_call.go) is made the same way.
 //
 // Port of the Android client (libwg-go/vk_account.go, 529dfad4; pre-squash
 // 5bc40366), itself from anton48/vk-turn-proxy-ios pkg/proxy/creds_vkcookie.go (written
@@ -82,6 +85,85 @@ func vkAccountCookieHeader() string {
 	return ""
 }
 
+// vkAccountUserAgent is the User-Agent of the browser the user signed in to VK
+// with — the tray's WebView2 window (winbridge/vklogin_windows.go, kept in
+// settings.json next to the session) — "" when the tray named none: a sign-in
+// from before the tray kept it, or one whose page did not say.
+var vkAccountUserAgent atomic.Pointer[string]
+
+// setVKAccountUserAgent is the tray's word on that browser, set with the cookie
+// before every proxy start (Config.VKAccountUA).
+func setVKAccountUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	vkAccountUserAgent.Store(&ua)
+}
+
+func vkAccountUserAgentValue() string {
+	if ua := vkAccountUserAgent.Load(); ua != nil {
+		return *ua
+	}
+	return ""
+}
+
+// vkAccountIdentity is the browser every request made as the signed-in user
+// presents: the one the user signed in with, ok false if ua names no Chrome
+// major to pair a ClientHello with (vkChromeClientProfile).
+//
+// Not the session identity (vkSessionIdentity) the anonymous flow and the
+// captcha use. That one is a Chrome/151 on Windows, pinned, while VK saw the
+// sign-in from the WebView2 runtime — Edge, of whatever major Windows has
+// updated it to, its UA ending in "Edg/…": one session from two browsers is
+// what a stolen session looks like (Android 09d1cd83, 2026-12-02, set against
+// anton48/vk-turn-proxy-ios, whose cookie path sends the WKWebView User-Agent
+// it captured on every request). WebView2 is Chromium of its major, and Edge's
+// TLS is Chrome's, so the ClientHello and the shuffled extension order are the
+// session client's for that major; a major past the newest spec the fork ships
+// lands on the closest one below it, as the session's does.
+//
+// What stays per request: the OK device_id of each fetch (getVKCredsViaAccount)
+// is new, as anton48's — one shared by the groups that fetch in parallel made
+// them one device joining one call twice, error_code 10 (Android CaptchaPersona).
+func vkAccountIdentity(ua string) (Profile, int, bool) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" || len(ua) > 512 || strings.IndexFunc(ua, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return Profile{}, 0, false
+	}
+	major := chromeMajorFromUA(ua)
+	if major <= 0 {
+		return Profile{}, 0, false
+	}
+	return Profile{UserAgent: ua, AcceptLanguage: vkRussianAcceptLanguage}, major, true
+}
+
+// vkUserAgentTag names a User-Agent in the log by a short digest: two lines
+// with the same tag went out as the same browser, which is what a reconnect is
+// to keep (vkAccountIdentity; on 2026-12-03 Android's WebView gave two
+// processes two strings).
+func vkUserAgentTag(ua string) string {
+	sum := sha256.Sum256([]byte(ua))
+	return hex.EncodeToString(sum[:3])
+}
+
+// VKUserAgentTag is vkUserAgentTag for the tray's log: the sign-in window names
+// the browser it kept by the tag the proxy's lines carry.
+func VKUserAgentTag(ua string) string { return vkUserAgentTag(strings.TrimSpace(ua)) }
+
+// newVKAccountClient is the client for requests as the signed-in user, under
+// vkAccountIdentity of ua; a nil client and no error when ua gives none: the
+// caller's session client serves, as before the sign-in's browser was known. A
+// test replaces it.
+var newVKAccountClient = func(dialFor vkDialMaker, ua string) (tlsclient.HttpClient, Profile, int, error) {
+	profile, major, ok := vkAccountIdentity(ua)
+	if !ok {
+		return nil, Profile{}, 0, nil
+	}
+	client, err := newVKClientAs(dialFor, major)
+	if err != nil {
+		return nil, Profile{}, 0, err
+	}
+	return client, profile, major, nil
+}
+
 // vkAccountKey names the VK sign-in a TURN credential is fetched under, for the
 // credential slots (dropCredsOfAnotherSignIn): "" with nobody signed in, otherwise a
 // one-way digest of the session's cookies — enough to tell one sign-in from
@@ -114,35 +196,47 @@ var startSignIn struct {
 }
 
 // dropCredsOfAnotherSignIn: a credential serves only the VK sign-in it was
-// fetched under. A start under another sign-in than the start before it in
-// this process drops every slot first (invalidateAllCaches): the slots hold
-// what the sign-in before fetched. Not on the first start of a process, whose
-// slots are empty. Called by StartProxy once it has set the start's session.
+// fetched under — or, our server's, the app session it was fetched under
+// (serverCredsKey). A start under another sign-in or session than the start
+// before it in this process drops every slot first (invalidateAllCaches): the
+// slots hold what the one before fetched. Not on the first start of a process,
+// whose slots are empty and whose file of our server's credentials is still to
+// be read (loadServerCreds). Called by StartProxy once it has set the start's
+// session.
 //
 // The in-process half of Android 529dfad4's loadTurnCreds (pre-squash
-// 39adf07a): Windows keeps no turn_creds.json (declined 2026-10-24 — the tray
-// lives for weeks), so there is no file of another sign-in to leave unread.
+// 39adf07a): Windows keeps no file of VK's credentials (declined 2026-10-24 —
+// the tray lives for weeks); our server's file names its session itself
+// (server_creds_store.go).
 func dropCredsOfAnotherSignIn(account string) {
 	startSignIn.Lock()
 	prev, started := startSignIn.key, startSignIn.started
 	startSignIn.key, startSignIn.started = account, true
 	startSignIn.Unlock()
 	if started && prev != account {
-		turnLog("[Auth] VK %s since the last start: credentials fetched before it dropped", accountChange(prev, account))
+		turnLog("[Auth] %s since the last start: credentials fetched before it dropped", accountChange(prev, account))
 		invalidateAllCaches()
 	}
 }
 
-// accountChange says, for the log, how the VK sign-in went from prev to next
-// (vkAccountKey values, never printed: they are digests of the session).
+// accountChange says, for the log, how the credentials' sign-in went from prev
+// to next (vkAccountKey or serverCredsKey values, never printed: they are
+// digests of the session).
 func accountChange(prev, next string) string {
+	prevServer, nextServer := strings.HasPrefix(prev, "server:"), strings.HasPrefix(next, "server:")
 	switch {
+	case prevServer && nextServer:
+		return "Another app session with our server"
+	case nextServer:
+		return "Credentials from our server"
+	case prevServer:
+		return "Credentials from VK"
 	case prev == "":
-		return "sign-in"
+		return "VK sign-in"
 	case next == "":
-		return "sign-out"
+		return "VK sign-out"
 	default:
-		return "sign-in as another session"
+		return "VK sign-in as another session"
 	}
 }
 
@@ -167,6 +261,93 @@ func vkAccountBannedf(format string, a ...interface{}) error {
 	return fmt.Errorf("%w: %w: %w: "+format, append([]interface{}{errCallRequiresAuth, errVKAccountRejected, errVKAccountBanned}, a...)...)
 }
 
+// vkAccountAPI is one conversation with VK as the signed-in user: the session
+// cookies go to VK's own hosts only, as a browser would send them, and the web
+// token rides as a bearer. Shared by the credential fetch and the own call
+// (vk_own_call.go).
+type vkAccountAPI struct {
+	ctx     context.Context
+	cookie  string
+	client  tlsclient.HttpClient
+	profile Profile
+}
+
+func (a vkAccountAPI) post(step, endpoint string, form neturl.Values, bearer string) (map[string]interface{}, error) {
+	req, err := fhttp.NewRequestWithContext(a.ctx, "POST", endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("%s: create request: %w", step, withoutRequestURL(err))
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", a.profile.UserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", profileAcceptLanguage(a.profile))
+	req.Header.Set("Origin", "https://"+vkAccountHost)
+	req.Header.Set("Referer", "https://"+vkAccountHost+"/")
+	// The VK session goes to VK's own hosts only, as a browser would send it:
+	// OK knows the user by the call token in session_data, not by VK's cookies.
+	if host := req.URL.Hostname(); host == vkAccountHost || strings.HasSuffix(host, "."+vkAccountHost) {
+		req.Header.Set("Cookie", a.cookie)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, transientVKCallsf("%s: %w: %w", step, errVKCallsNoResponse, withoutRequestURL(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 500 {
+		return nil, transientVKCallsf("%s: HTTP %d", step, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, transientVKCallsf("%s: read response: %w", step, err)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, transientVKCallsf("%s: unmarshal JSON (HTTP %d)", step, resp.StatusCode)
+	}
+	return out, nil
+}
+
+// vkAccountAPIError classifies a VK API error in resp, nil without one.
+func vkAccountAPIError(step string, resp map[string]interface{}) error {
+	errObj, ok := resp["error"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	code, _ := errObj["error_code"].(float64)
+	msg, _ := errObj["error_msg"].(string)
+	if int(code) == vkAuthFailedCode {
+		return vkAccountRejectedf("%s: VK API error_code=%d: %s", step, int(code), msg)
+	}
+	if int(code) == vkUserGoneCode {
+		return vkAccountBannedf("%s: VK API error_code=%d: %s", step, int(code), msg)
+	}
+	if isRetryableVKCode(int(code)) {
+		return transientVKCallsf("%s: VK API error_code=%d: %s", step, int(code), msg)
+	}
+	return fmt.Errorf("%s: VK API error_code=%d: %s", step, int(code), msg)
+}
+
+// webToken is step 1: the session cookies → a web access token of VK's web app
+// (vkAccountAppID) and the id of the user it is for, 0 if VK names none. An
+// empty token is VK's answer to a session that is no longer signed in.
+func (a vkAccountAPI) webToken(step string) (string, int64, error) {
+	resp, err := a.post(step, "https://login."+vkAccountHost+"/?act=web_token",
+		neturl.Values{"version": {"1"}, "app_id": {vkAccountAppID}}, "")
+	if err != nil {
+		return "", 0, err
+	}
+	token, _ := extractVKCallsStr(resp, "data", "access_token")
+	if token == "" {
+		kind, _ := resp["type"].(string)
+		return "", 0, vkAccountRejectedf("%s: no access_token (type=%q)", step, kind)
+	}
+	uid, _ := extractVKCallsFloat(resp, "data", "user_id")
+	return token, int64(uid), nil
+}
+
 // getVKCredsViaAccount returns (username, password, resolvedTurnAddrs,
 // lifetimeSecs, error) for the call as the signed-in VK user. One attempt: the
 // worker's backoff repeats a fetch that failed on the way.
@@ -174,78 +355,16 @@ func getVKCredsViaAccount(ctx context.Context, link, cookie string, client tlscl
 	if cookie == "" {
 		return "", "", nil, 0, vkAccountRejectedf("no VK session")
 	}
+	api := vkAccountAPI{ctx: ctx, cookie: cookie, client: client, profile: profile}
+	post, apiError := api.post, vkAccountAPIError
 
-	post := func(step, endpoint string, form neturl.Values, bearer string) (map[string]interface{}, error) {
-		req, err := fhttp.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
-		if err != nil {
-			return nil, fmt.Errorf("%s: create request: %w", step, withoutRequestURL(err))
-		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("User-Agent", profile.UserAgent)
-		req.Header.Set("Accept", "*/*")
-		req.Header.Set("Accept-Language", profileAcceptLanguage(profile))
-		req.Header.Set("Origin", "https://"+vkAccountHost)
-		req.Header.Set("Referer", "https://"+vkAccountHost+"/")
-		// The VK session goes to VK's own hosts only, as a browser would send it:
-		// OK knows the user by the call token in session_data, not by VK's cookies.
-		if host := req.URL.Hostname(); host == vkAccountHost || strings.HasSuffix(host, "."+vkAccountHost) {
-			req.Header.Set("Cookie", cookie)
-		}
-		if bearer != "" {
-			req.Header.Set("Authorization", "Bearer "+bearer)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, transientVKCallsf("%s: %w: %w", step, errVKCallsNoResponse, withoutRequestURL(err))
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode >= 500 {
-			return nil, transientVKCallsf("%s: HTTP %d", step, resp.StatusCode)
-		}
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, transientVKCallsf("%s: read response: %w", step, err)
-		}
-		var out map[string]interface{}
-		if err := json.Unmarshal(body, &out); err != nil {
-			return nil, transientVKCallsf("%s: unmarshal JSON (HTTP %d)", step, resp.StatusCode)
-		}
-		return out, nil
-	}
-	apiError := func(step string, resp map[string]interface{}) error {
-		errObj, ok := resp["error"].(map[string]interface{})
-		if !ok {
-			return nil
-		}
-		code, _ := errObj["error_code"].(float64)
-		msg, _ := errObj["error_msg"].(string)
-		if int(code) == vkAuthFailedCode {
-			return vkAccountRejectedf("%s: VK API error_code=%d: %s", step, int(code), msg)
-		}
-		if int(code) == vkUserGoneCode {
-			return vkAccountBannedf("%s: VK API error_code=%d: %s", step, int(code), msg)
-		}
-		if isRetryableVKCode(int(code)) {
-			return transientVKCallsf("%s: VK API error_code=%d: %s", step, int(code), msg)
-		}
-		return fmt.Errorf("%s: VK API error_code=%d: %s", step, int(code), msg)
-	}
-
-	// Step 1: the session cookies → a web access token. An empty token is VK's
-	// answer to a session that is no longer signed in.
-	resp1, err := post("account step1 web_token", "https://login."+vkAccountHost+"/?act=web_token",
-		neturl.Values{"version": {"1"}, "app_id": {vkAccountAppID}}, "")
+	// Step 1: the session cookies → a web access token.
+	accessToken, uid, err := api.webToken("account step1 web_token")
 	if err != nil {
 		return "", "", nil, 0, err
 	}
-	accessToken, _ := extractVKCallsStr(resp1, "data", "access_token")
-	if accessToken == "" {
-		kind, _ := resp1["type"].(string)
-		return "", "", nil, 0, vkAccountRejectedf("account step1 web_token: no access_token (type=%q)", kind)
-	}
 	// Whose token it is says whether the session was a whole sign-in; the id
 	// itself stays out of the log.
-	uid, _ := extractVKCallsFloat(resp1, "data", "user_id")
 	turnLog("[VK Account] step1 OK, web access token (user id %s)", map[bool]string{true: "set", false: "missing"}[uid > 0])
 
 	// Step 2: the OK application key calls use. VK's own default if it names none.

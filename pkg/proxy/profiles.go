@@ -121,6 +121,10 @@ func chromeMajorFromUA(ua string) int {
 	return major
 }
 
+// vkRussianAcceptLanguage is the Accept-Language of a Chrome or Edge set to
+// Russian, English second.
+const vkRussianAcceptLanguage = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+
 // vkSessionIdentity returns the browser identity every phase of one VK session
 // presents, together with the Chrome major it claims. The major is what selects
 // the ClientHello (vkChromeClientProfile), so both come from here and can never
@@ -137,7 +141,7 @@ func vkSessionIdentity() (Profile, int) {
 		SecChUaMobile:   "?0",
 		SecChUaPlatform: `"Windows"`,
 		Platform:        "Win32",
-		AcceptLanguage:  "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+		AcceptLanguage:  vkRussianAcceptLanguage,
 	}
 	major := chromeMajorFromUA(p.UserAgent)
 	if major <= 0 {

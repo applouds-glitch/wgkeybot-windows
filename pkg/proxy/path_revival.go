@@ -73,6 +73,7 @@ func (s *stream) notePathProven() {
 	s.pathProofs.Add(1)
 	s.flowFails.Store(nil) // a session of its own got through (relay_heard_by_others.go)
 	litPath()
+	peerAnswered(time.Now()) // peer_silence.go
 	proofWait.Lock()
 	close(proofWait.next)
 	proofWait.next = make(chan struct{})

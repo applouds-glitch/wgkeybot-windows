@@ -43,12 +43,14 @@ func (a *App) loadConfigInfo() {
 		cfg, err = winbridge.ParseEncryptedConfig(path)
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.savedConfig = cfg
 	a.configError = ""
 	if err != nil {
 		a.configError = "Конфиг недоступен. Импортируйте токен для подключения."
 	}
+	a.mu.Unlock()
+	// У нового конфига резервного режима может не быть — или он появился.
+	a.refreshConnectionModeMenu()
 }
 
 func (a *App) dashboardSnapshot() dashboardSnapshot {
@@ -63,6 +65,7 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 	if a.settings.Mode == winbridge.ModeSOCKS {
 		s.hint = fmt.Sprintf("SOCKS5 · 127.0.0.1:%d · настройте прокси в нужном приложении.", a.settings.SocksPort)
 	}
+	modeHint := s.hint
 	s.session = "Трафик текущего соединения · сброс при подключении"
 	if a.disconnecting {
 		s.status = "Отключение…"
@@ -104,6 +107,8 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 			s.configNote += " · есть обновление для следующего подключения"
 		}
 	}
+	// Резервный режим — в заметке у конфига и в подсказке (reserve.go).
+	a.reserveDashboard(&s, modeHint)
 	if cfg == nil {
 		s.config = a.configError
 	} else {
@@ -123,9 +128,13 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 		if line := subscription.Line(a.settings.SubscriptionExpiresAt, time.Now(), time.Local); line != "" {
 			checked = append(checked, line)
 		}
-		// Вход в VK (vkaccount.go): без него с 2026-12-02 не подключиться.
-		// По сохранённому полю, без DPAPI на каждом опросе окна.
-		if a.settings.VKAccount != "" {
+		// Вход в VK (vkaccount.go): со своим аккаунтом без него с 2026-12-02
+		// не подключиться; с нашим сервером (vkaccess.go) он не нужен, и
+		// строка — о сервере. По сохранённому полю, без DPAPI на каждом опросе
+		// окна.
+		if a.settings.CredsFromServer() {
+			checked = append(checked, "Доступ к VK: наш сервер")
+		} else if a.settings.VKAccount != "" {
 			checked = append(checked, "Вход в VK выполнен")
 		} else {
 			checked = append(checked, "Нет входа в VK")
@@ -157,7 +166,9 @@ func (a *App) runDashboard() {
 	w.label("v"+Version, 380, 26, 90, 22, 0)
 	checkUpdate := w.add("BUTTON", "Проверить обновление", wsTabstop, idCheckUpdate, 470, 20, 166, 30, 0)
 	status := w.label("Отключено", 24, 58, 612, 28, 2)
-	w.add("BUTTON", "Режим подключения", bsGroupbox, 0, 24, 94, 612, 96, 0)
+	// «Режим работы» — VPN или SOCKS (в меню трея — «Режим»): «Режимом
+	// подключения» трей называет «Основной»/«Резервный» (reserve.go).
+	w.add("BUTTON", "Режим работы", bsGroupbox, 0, 24, 94, 612, 96, 0)
 	vpn := w.add("BUTTON", "&VPN", bsRadiobutton|wsTabstop|wsGroup, idVPN, 40, 116, 84, 26, 0)
 	socks := w.add("BUTTON", "SOCKS5 &прокси", bsRadiobutton|wsTabstop, idSOCKS, 130, 116, 174, 26, 0)
 	connect := w.add("BUTTON", "Подключить", bsPushbutton|wsTabstop|wsGroup, idConnect, 336, 112, 138, 32, 0)

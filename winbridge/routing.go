@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/wgkeybot/windows/pkg/dnstun"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -37,9 +38,12 @@ type RouteManager struct {
 	mu       sync.Mutex
 	physLUID winipcfg.LUID // LUID физического интерфейса с дефолтным маршрутом
 	physGW   netip.Addr    // IP шлюза физической сети
-	owned    map[netip.Addr]struct{}
-	order    []netip.Addr            // owned в порядке добавления (для журнала и отката)
-	inTunnel map[netip.Addr]struct{} // DNS-серверы туннеля: bypass к ним запрещён
+	// physIndex — индекс того же интерфейса: к нему привязывается сокет,
+	// которому нужно мимо туннеля без маршрута (PhysicalInterfaceIndex).
+	physIndex uint32
+	owned     map[netip.Addr]struct{}
+	order     []netip.Addr            // owned в порядке добавления (для журнала и отката)
+	inTunnel  map[netip.Addr]struct{} // DNS-серверы туннеля: bypass к ним запрещён
 }
 
 // errTunnelDNS — отказ в bypass-маршруте к DNS-серверу туннеля. Резолвер прокси
@@ -54,12 +58,23 @@ func NewRouteManager(tunnelDNS []string) (*RouteManager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot find default gateway: %w", err)
 	}
-	log.Printf("[ROUTE] Physical gateway: %s via ifindex %d", gw, ifIndex)
+	routeLogf("[ROUTE] Physical gateway: %s via ifindex %d", gw, ifIndex)
 	inTunnel := tunnelDNSSet(tunnelDNS)
 	if len(inTunnel) > 0 {
-		log.Printf("[ROUTE] Tunnel DNS servers never get a bypass route: %v", tunnelDNS)
+		routeLogf("[ROUTE] Tunnel DNS servers never get a bypass route: %v", tunnelDNS)
 	}
-	return &RouteManager{physLUID: luid, physGW: gw, owned: map[netip.Addr]struct{}{}, inTunnel: inTunnel}, nil
+	return &RouteManager{physLUID: luid, physGW: gw, physIndex: ifIndex, owned: map[netip.Addr]struct{}{}, inTunnel: inTunnel}, nil
+}
+
+// PhysicalInterfaceIndex — индекс физического интерфейса, через шлюз которого
+// идут bypass-маршруты (proxy.PhysicalInterfaceRouter): к нему
+// proxy.DialIPOutsideTunnel привязывает свой сокет (IP_UNICAST_IF), а не ставит
+// маршрут, который увёл бы мимо туннеля и чужой трафик к тому же адресу.
+// Смена шлюза (Refresh) обновляет индекс.
+func (r *RouteManager) PhysicalInterfaceIndex() (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.physIndex, r.physIndex != 0
 }
 
 // tunnelDNSSet разбирает Interface.DNS в множество адресов для inTunnel.
@@ -100,7 +115,7 @@ func (r *RouteManager) EnsureBypassRoute(ipStr string) error {
 		return nil
 	}
 	if ip.Is4() != r.physGW.Is4() {
-		log.Printf("[ROUTE] Skipping %s: address family differs from gateway %s", ip, r.physGW)
+		routeLogf("[ROUTE] Skipping %s: address family differs from gateway %s", ip, r.physGW)
 		return nil
 	}
 	if err := r.addLocked(ip); err != nil {
@@ -119,9 +134,9 @@ func (r *RouteManager) addLocked(ip netip.Addr) error {
 	err := r.physLUID.AddRoute(dst, r.physGW, 0)
 	switch {
 	case err == nil:
-		log.Printf("[ROUTE] Added bypass route: %s via %s", dst, r.physGW)
+		routeLogf("[ROUTE] Added bypass route: %s via %s", dst, r.physGW)
 	case errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS):
-		log.Printf("[ROUTE] Bypass route %s via %s already present — adopted", dst, r.physGW)
+		routeLogf("[ROUTE] Bypass route %s via %s already present — adopted", dst, r.physGW)
 	default:
 		return fmt.Errorf("add route %s via %s: %w", dst, r.physGW, err)
 	}
@@ -135,7 +150,7 @@ func (r *RouteManager) addLocked(ip netip.Addr) error {
 func (r *RouteManager) AddTURNRoutes(turnServerIPs []string) {
 	for _, ipStr := range turnServerIPs {
 		if err := r.EnsureBypassRoute(ipStr); err != nil {
-			log.Printf("[ROUTE] Warning: %v", err)
+			routeLogf("[ROUTE] Warning: %v", err)
 		}
 	}
 }
@@ -152,22 +167,23 @@ func (r *RouteManager) Refresh() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if gw == r.physGW && luid == r.physLUID {
+		r.physIndex = ifIndex
 		return false
 	}
-	log.Printf("[ROUTE] Physical gateway changed: %s -> %s (ifindex %d), re-homing %d bypass route(s)", r.physGW, gw, ifIndex, len(r.order))
+	routeLogf("[ROUTE] Physical gateway changed: %s -> %s (ifindex %d), re-homing %d bypass route(s)", r.physGW, gw, ifIndex, len(r.order))
 	for _, ip := range r.order {
 		dst := netip.PrefixFrom(ip, ip.BitLen())
 		if err := r.physLUID.DeleteRoute(dst, r.physGW); err != nil {
-			log.Printf("[ROUTE] Warning: cannot remove route for %s via old gateway: %v", ip, err)
+			routeLogf("[ROUTE] Warning: cannot remove route for %s via old gateway: %v", ip, err)
 		}
 	}
-	r.physGW, r.physLUID = gw, luid
+	r.physGW, r.physLUID, r.physIndex = gw, luid, ifIndex
 	for _, ip := range r.order {
 		if ip.Is4() != r.physGW.Is4() {
 			continue
 		}
 		if err := r.addLocked(ip); err != nil {
-			log.Printf("[ROUTE] Warning: %v", err)
+			routeLogf("[ROUTE] Warning: %v", err)
 		}
 	}
 	return true
@@ -194,11 +210,11 @@ func (r *RouteManager) Reassert() {
 			restored++
 		case errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS):
 		default:
-			log.Printf("[ROUTE] Warning: cannot re-add route for %s via %s: %v", ip, r.physGW, err)
+			routeLogf("[ROUTE] Warning: cannot re-add route for %s via %s: %v", ip, r.physGW, err)
 		}
 	}
 	if restored > 0 {
-		log.Printf("[ROUTE] %d of %d bypass route(s) had gone with the interface — restored via %s", restored, len(r.order), r.physGW)
+		routeLogf("[ROUTE] %d of %d bypass route(s) had gone with the interface — restored via %s", restored, len(r.order), r.physGW)
 	}
 }
 
@@ -209,9 +225,9 @@ func (r *RouteManager) Cleanup() {
 	for _, ip := range r.order {
 		dst := netip.PrefixFrom(ip, ip.BitLen())
 		if err := r.physLUID.DeleteRoute(dst, r.physGW); err != nil {
-			log.Printf("[ROUTE] Warning: cannot remove route for %s: %v", ip, err)
+			routeLogf("[ROUTE] Warning: cannot remove route for %s: %v", ip, err)
 		} else {
-			log.Printf("[ROUTE] Removed bypass route: %s", dst)
+			routeLogf("[ROUTE] Removed bypass route: %s", dst)
 		}
 	}
 	r.order = nil
@@ -242,7 +258,7 @@ func SetupInterface(luid winipcfg.LUID, addresses []string, dnsServers []string)
 		for _, d := range dnsServers {
 			a, err := netip.ParseAddr(d)
 			if err != nil {
-				log.Printf("[ROUTE] Skipping invalid DNS %q: %v", d, err)
+				routeLogf("[ROUTE] Skipping invalid DNS %q: %v", d, err)
 				continue
 			}
 			if a.Is4() {
@@ -253,17 +269,17 @@ func SetupInterface(luid winipcfg.LUID, addresses []string, dnsServers []string)
 		}
 		if len(v4) > 0 {
 			if err := luid.SetDNS(windows.AF_INET, v4, nil); err != nil {
-				log.Printf("[ROUTE] Warning: set IPv4 DNS: %v", err)
+				routeLogf("[ROUTE] Warning: set IPv4 DNS: %v", err)
 			}
 		}
 		if len(v6) > 0 {
 			if err := luid.SetDNS(windows.AF_INET6, v6, nil); err != nil {
-				log.Printf("[ROUTE] Warning: set IPv6 DNS: %v", err)
+				routeLogf("[ROUTE] Warning: set IPv6 DNS: %v", err)
 			}
 		}
 	}
 
-	log.Printf("[ROUTE] Interface configured: addr=%v dns=%v", addresses, dnsServers)
+	routeLogf("[ROUTE] Interface configured: addr=%v dns=%v", addresses, dnsServers)
 	return nil
 }
 
@@ -272,14 +288,14 @@ func AddVPNRoutes(luid winipcfg.LUID, allowedIPs []string) error {
 	for _, cidr := range allowedIPs {
 		p, err := netip.ParsePrefix(cidr)
 		if err != nil {
-			log.Printf("[ROUTE] Skipping invalid AllowedIP %q: %v", cidr, err)
+			routeLogf("[ROUTE] Skipping invalid AllowedIP %q: %v", cidr, err)
 			continue
 		}
 		dst := p.Masked() // destination маршрута — адрес сети
 		if err := luid.AddRoute(dst, onLinkNextHop(dst), 0); err != nil {
-			log.Printf("[ROUTE] Warning: add route %s: %v", cidr, err)
+			routeLogf("[ROUTE] Warning: add route %s: %v", cidr, err)
 		} else {
-			log.Printf("[ROUTE] Added VPN route: %s", dst)
+			routeLogf("[ROUTE] Added VPN route: %s", dst)
 		}
 	}
 	return nil
@@ -356,4 +372,12 @@ func onLinkNextHop(p netip.Prefix) netip.Addr {
 		return netip.IPv4Unspecified()
 	}
 	return netip.IPv6Unspecified()
+}
+
+// routeLogf — строка журнала о маршрутах. Адреса встроенных резолверов
+// DNS-туннеля в ней заменены (dnstun.RedactBuiltin): в резервном режиме они
+// получают bypass-маршруты (reserve.go), в исходниках они замаскированы, и
+// журнал, отправленный в поддержку, не должен их раздавать.
+func routeLogf(format string, args ...any) {
+	log.Print(dnstun.RedactBuiltin(fmt.Sprintf(format, args...)))
 }

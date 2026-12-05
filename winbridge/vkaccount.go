@@ -8,13 +8,18 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/wgkeybot/windows/pkg/proxy"
 )
 
 // Аккаунт VK. С 2026-12-02 VK не пускает в звонки анонимно: getCallPreview
 // отвечает 960 на любую ссылку, и креды TURN прокси берёт от имени аккаунта VK
 // (pkg/proxy/vk_account.go, порт Android 529dfad4). Пользователь входит на
 // странице самого VK в окне WebView2 (vklogin_windows.go); хранится только
-// Cookie-заголовок сессии, «remixsid=…; p=…», — пароль видит одна страница VK.
+// Cookie-заголовок сессии, «remixsid=…; p=…», — пароль видит одна страница VK, —
+// и User-Agent того окна: всё от имени аккаунта прокси делает тем же браузером
+// (порт Android 09d1cd83). Свой аккаунт — один из двух путей к звонкам VK;
+// второй — креды нашего сервера, без аккаунта VK (server_creds.go).
 //
 // Куки — ключи от аккаунта VK пользователя, поэтому лежат только под DPAPI (как
 // ссылки режима эксперта): не зашифровалось — вход не сохраняется, а не ложится
@@ -44,12 +49,14 @@ func (s AppSettings) VKAccountCookie() string {
 // VKSignedIn сообщает, есть ли сохранённый вход в VK.
 func (s AppSettings) VKSignedIn() bool { return s.VKAccountCookie() != "" }
 
-// SetVKAccount сохраняет сессию VK (или забывает её при cookie == ""); на диск
-// настройки пишет вызывающий — SaveSettings.
-func (s *AppSettings) SetVKAccount(cookie string) error {
+// SetVKAccount сохраняет сессию VK и User-Agent окна, в котором был вход (или
+// забывает обе при cookie == ""); на диск настройки пишет вызывающий —
+// SaveSettings. Свой звонок (vkowncall.go) выход не стирает, как Android: вход
+// снова в тот же аккаунт его оставляет, а лежит он под DPAPI.
+func (s *AppSettings) SetVKAccount(cookie, userAgent string) error {
 	cookie = strings.TrimSpace(cookie)
 	if cookie == "" {
-		s.VKAccount = ""
+		s.VKAccount, s.VKAccountUA = "", ""
 		return nil
 	}
 	blob, err := encryptDPAPI([]byte(cookie))
@@ -58,19 +65,33 @@ func (s *AppSettings) SetVKAccount(cookie string) error {
 		return errVKAccountStore
 	}
 	s.VKAccount = base64.StdEncoding.EncodeToString(blob)
+	s.VKAccountUA = strings.TrimSpace(userAgent)
 	return nil
 }
 
 // ApplyVKAccount кладёт сессию VK из настроек в копию cfg — ту, с которой
-// поднимется подключение. Трей зовёт её перед каждым Connect, переподключение
-// watchdog'а включительно: вход и выход действуют со следующего подключения,
-// как на Android и iOS. Перезапуск транспорта под живым туннелем идёт с сессией
-// своего подключения.
+// поднимется подключение, — вместе с User-Agent окна входа: от имени аккаунта
+// прокси идёт тем браузером, с которого VK видел вход (proxy vkAccountIdentity).
+// Трей зовёт её перед каждым Connect, переподключение watchdog'а включительно:
+// вход и выход действуют со следующего подключения, как на Android и iOS.
+// Перезапуск транспорта под живым туннелем идёт с сессией своего подключения.
+// С доступом к звонкам через наш сервер (server_creds.go) сессии VK в копии
+// нет, а креды выдаёт сервер.
 func ApplyVKAccount(cfg *TunnelConfig, s AppSettings) *TunnelConfig {
 	c := *cfg
+	c.TURN.CredsSource = proxy.CredsSource{}
+	if s.CredsFromServer() {
+		return applyServerCreds(c, s)
+	}
 	c.TURN.VKAccount = s.VKAccountCookie()
+	c.TURN.VKAccountUA = ""
 	if c.TURN.VKAccount != "" {
-		log.Printf("[VK Account] connecting with the signed-in VK account")
+		c.TURN.VKAccountUA = s.VKAccountUA
+		browser := "the sign-in browser unknown — the proxy's own identity"
+		if c.TURN.VKAccountUA != "" {
+			browser = "as the sign-in browser, UA #" + proxy.VKUserAgentTag(c.TURN.VKAccountUA)
+		}
+		log.Printf("[VK Account] connecting with the signed-in VK account (%s)", browser)
 	}
 	return &c
 }
@@ -110,6 +131,9 @@ func VKAccountBanned(err error) bool { return errors.Is(err, errVKAccountBanned)
 // VK по входу и по звонку узнаются по маркерам. Остальное — msgTurnFatal.
 func TurnFatalError(reason string) error {
 	switch {
+	case strings.Contains(reason, "SERVER_CREDS_UNAUTHORIZED"):
+		// Подписка кончилась посреди сессии на кредах нашего сервера.
+		return errServerCredsRefused
 	case strings.Contains(reason, "VK_ACCOUNT_BANNED"):
 		return errVKAccountBanned
 	case strings.Contains(reason, "VK_LOGIN_REJECTED"):

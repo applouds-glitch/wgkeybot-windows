@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wgkeybot/windows/pkg/crashlog"
+	"github.com/wgkeybot/windows/pkg/expert"
 	"github.com/wgkeybot/windows/pkg/proxy"
 	"github.com/wgkeybot/windows/pkg/watchdog"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
@@ -69,6 +70,8 @@ func InitProxyState() {
 	dir := DefaultConfigDir()
 	os.MkdirAll(dir, 0700)
 	proxy.SetStateDir(dir)
+	// И креды нашего сервера — под DPAPI (server_creds.go).
+	proxy.SetServerCredsStore(ServerCredsStore())
 }
 
 // nulFreeWriter вырезает NUL из строк стандартного log: ошибки прокси, которые
@@ -113,6 +116,12 @@ type Manager struct {
 	// транспорт по рукопожатию старого и перезапустил бы или снёс его, пока
 	// тот поднимается (ревью Codex порта на Windows, 2026-10-23).
 	relaySwitchedAt atomic.Pointer[time.Time]
+
+	// ownCalls — где трей держит свой звонок VK того, кто вошёл (vkowncall.go,
+	// UseVKOwnCall); nil — подключению он не положен. onOwnCall — подключение
+	// идёт по нему.
+	ownCalls  VKOwnCallStore
+	onOwnCall atomic.Bool
 }
 
 // NewManager создаёт Manager для заданного конфига в режиме VPN.
@@ -306,7 +315,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 		proxyCfg.ListenAddr = "127.0.0.1:0"
 	}
 
-	if proxyCfg.VKLink == "" {
+	if proxyCfg.VKLink == "" && !proxyCfg.DNSMode {
 		return terminal(fmt.Errorf(
 			"конфиг %q не содержит настроек TURN.\n\n"+
 				"Убедитесь, что конфиг получен через бота @wg_key_bot\n"+
@@ -315,19 +324,58 @@ func (m *Manager) Connect(ctx context.Context) error {
 		))
 	}
 
-	// 4. Создаём и запускаем TURN-прокси.
-	t, err := proxy.NewTunnel(proxyCfg)
-	if err != nil {
-		return fmt.Errorf("new tunnel: %w", err)
+	// 3b. Свой звонок VK того, кто вошёл (vkowncall.go, Android 6491722d): его
+	//     ссылка — ссылка этого старта вместо ссылок конфига; не вышло — ссылки
+	//     конфига. Ссылки считаются, не пишутся: журнал уходит в поддержку, а
+	//     ссылка пускает в звонок кого угодно.
+	ownCalls := m.ownCalls
+	m.onOwnCall.Store(false)
+	// С кредами нашего сервера (server_creds.go) звонок — из конфига: от
+	// имени аккаунта VK такой старт никуда не ходит. Резервный режим в VK не
+	// ходит вовсе (reserve.go): ни своего звонка, ни входа.
+	if ownCalls != nil && proxyCfg.VKAccount != "" && !proxyCfg.CredsSource.Server && !proxyCfg.DNSMode {
+		// Резолверы этой сети — до похода в VK: прокси узнает их только в
+		// StartBootstrap, а за белым списком одни они и отвечают.
+		if len(sysDNS) > 0 {
+			proxy.InitSystemDns(sysDNS)
+		}
+		configLinks := len(expert.SplitConfigLinks(proxyCfg.VKLink))
+		call, ok := EnsureVKOwnCall(ctx, ownCalls, proxyCfg.VKAccount, proxyCfg.VKAccountUA)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ok {
+			proxyCfg.VKLink = call.Link
+			m.onOwnCall.Store(true)
+			log.Printf("[Manager] VK link: the own call of the signed-in VK account stands in for the %d from the config", configLinks)
+		} else {
+			log.Printf("[Manager] VK link: no own call of the signed-in VK account — the %d from the config", configLinks)
+		}
 	}
-	m.tunnel = t
 
-	t.StartBootstrap()
+	// 4. Создаём и запускаем TURN-прокси (в резервном режиме — транспорт через
+	//    DNS-туннель на том же локальном порту, reserve.go).
+	bootstrapBegan := time.Now()
+	start := func() (*proxy.Tunnel, error) {
+		t, err := proxy.NewTunnel(proxyCfg)
+		if err != nil {
+			return nil, fmt.Errorf("new tunnel: %w", err)
+		}
+		m.tunnel = t
+		t.StartBootstrap()
+		return t, nil
+	}
+	t, err := start()
+	if err != nil {
+		return err
+	}
+	// Свой звонок заменяется на старте один раз (Android 09d1cd83).
+	renewedOwnCall := false
 
 	// 5. Добавляем host-маршруты для TURN-серверов через физический шлюз.
 	//    Делаем до WireGuard, чтобы при старте WireGuard они уже работали.
 	//    Только в VPN-режиме — в SOCKS нет 0.0.0.0/0, петли не возникает.
-	if routeMgr != nil && cfg.TURN.TurnIP != "" {
+	if routeMgr != nil && cfg.TURN.TurnIP != "" && !proxyCfg.DNSMode {
 		routeMgr.AddTURNRoutes([]string{cfg.TURN.TurnIP})
 	}
 
@@ -345,6 +393,37 @@ func (m *Manager) Connect(ctx context.Context) error {
 		}
 		if status == proxy.ReadyStatusOK {
 			break
+		}
+		// Своего звонка больше нет (VK: CALL_UNAVAILABLE — OK 1107 «Call not
+		// found», Android 09d1cd83): новый и одна попытка заново, как Android.
+		// Не вышло — ErrOwnVKCallEnded, «подключитесь снова»: следующее
+		// подключение опять сверит или заведёт свой звонок, — а не «обновите
+		// конфиг», как у мёртвой ссылки конфига: она тут ни при чём.
+		if m.onOwnCall.Load() && (status == proxy.ReadyStatusCallUnavailable ||
+			(status == proxy.ReadyStatusTurnFatal && NeedsFreshConfig(TurnFatalError(t.TurnFatalReason())))) {
+			if renewedOwnCall {
+				return terminal(ErrOwnVKCallEnded)
+			}
+			renewedOwnCall = true
+			call, ok := renewVKOwnCall(ctx, ownCalls, proxyCfg.VKAccount, proxyCfg.VKAccountUA)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !ok {
+				m.onOwnCall.Store(false)
+				return terminal(ErrOwnVKCallEnded)
+			}
+			log.Printf("[Manager] Starting the TURN proxy again on the new own VK call")
+			proxyCfg.VKLink = call.Link
+			t.Stop()
+			m.tunnel = nil
+			if t, err = start(); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := reserveStartError(status); err != nil {
+			return err
 		}
 		switch status {
 		case proxy.ReadyStatusCaptchaRequired:
@@ -370,6 +449,12 @@ func (m *Manager) Connect(ctx context.Context) error {
 			return errVKUnreachable
 		case proxy.ReadyStatusRelaysCarryNothing:
 			return relaysCarryNothing(t.RelaysOverTCP())
+		case proxy.ReadyStatusServerCredsUnauthorized:
+			return terminal(errServerCredsRefused)
+		case proxy.ReadyStatusServerCredsUnavailable:
+			return errServerCredsUnavailable
+		case proxy.ReadyStatusServerUnreachable:
+			return errServerUnreachable
 		default:
 			return fmt.Errorf("TURN proxy failed (status %d)", status)
 		}
@@ -458,6 +543,14 @@ func (m *Manager) Connect(ctx context.Context) error {
 		}
 	}
 
+	// 12b. Резервный режим судят по первому рукопожатию (reserve.go): без него
+	//      пользователь узнаёт, что не так, а не видит «Подключено».
+	if proxyCfg.DNSMode {
+		if err := m.awaitReserveHandshake(ctx, t, bootstrapBegan); err != nil {
+			return err
+		}
+	}
+
 	// 13. Событийный детект смены сети (см. NetworkWatcher); опрос из tray
 	//     остаётся страховкой. Неудача регистрации не фатальна — останется
 	//     только опрос.
@@ -516,6 +609,9 @@ func (m *Manager) RebuildTransport(ctx context.Context, newCredentials bool) err
 	if !connected || t == nil {
 		return errNotConnected
 	}
+	if t.DNSMode() {
+		return m.rebuildReserve(t)
+	}
 	line := "No WireGuard handshake for minutes — rebuilding the TURN transport"
 	if newCredentials {
 		line += " on new credentials"
@@ -564,6 +660,12 @@ func (m *Manager) awaitTransport(ctx context.Context, t *proxy.Tunnel) error {
 			return errVKUnreachable
 		case proxy.ReadyStatusRelaysCarryNothing:
 			return relaysCarryNothing(t.RelaysOverTCP())
+		case proxy.ReadyStatusServerCredsUnauthorized:
+			return terminal(errServerCredsRefused)
+		case proxy.ReadyStatusServerCredsUnavailable:
+			return errServerCredsUnavailable
+		case proxy.ReadyStatusServerUnreachable:
+			return errServerUnreachable
 		default:
 			return fmt.Errorf("TURN transport failed to start (status %d)", status)
 		}
@@ -631,6 +733,10 @@ type TunnelStats struct {
 	// устройстве (proxy.Tunnel.PeerConflict): сервер отвечает на рукопожатие
 	// сразу и снова замолкает, раз за разом. Ноль, пока не выглядит.
 	PeerConflict time.Duration
+	// ReserveMode — подключение идёт резервным режимом (reserve.go), и
+	// DNSStream — его поток через DNS-туннель до шлюза.
+	ReserveMode bool
+	DNSStream   proxy.DNSTransportStatus
 }
 
 // RelaysSilentShown — сколько путь должен молчать, чтобы трей сказал «Релеи не
@@ -669,12 +775,12 @@ func (m *Manager) Stats() TunnelStats {
 
 	uapi, err := m.tunnel.IpcGet()
 	if err != nil {
-		return TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence(), PeerConflict: m.tunnel.PeerConflict()}
+		return m.withReserve(TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence(), PeerConflict: m.tunnel.PeerConflict()})
 	}
 	st := parseWGStats(uapi)
 	st.PathSilent = m.tunnel.PathSilence()
 	st.PeerConflict = m.tunnel.PeerConflict()
-	return st
+	return m.withReserve(st)
 }
 
 // IsConnected возвращает true если тоннель поднят.
@@ -747,6 +853,9 @@ func (m *Manager) CheckNetworkChange() bool {
 	}
 
 	cur, online := currentPhysNet()
+	if online && cur != prev {
+		m.noteReserveNetwork(t) // до сигналов прокси: поток заменится сразу
+	}
 	proxy.SetNetworkAvailable(online)
 	back := false
 	if lost := !online && prev.gw != ""; m.netLost.Swap(lost) != lost {

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -86,6 +88,73 @@ func ensureBypass(addr string) error {
 		return fmt.Errorf("%w: %w", errBypassRoute, err)
 	}
 	return nil
+}
+
+// PhysicalInterfaceRouter is a BypassRouter that also names the physical
+// interface its routes go through, so that one socket can be sent out of it
+// without a route (DialIPOutsideTunnel). ok false: no physical interface is
+// known now.
+type PhysicalInterfaceRouter interface {
+	PhysicalInterfaceIndex() (index uint32, ok bool)
+}
+
+// bindSocketToInterface sends the socket's traffic out of the interface with
+// index, whatever the routing table says (IP_UNICAST_IF on Windows). A test
+// replaces it.
+var bindSocketToInterface = bindSocketToInterfaceOS
+
+// isIPv6Network reports whether a dialer's Control network ("tcp4", "tcp6",
+// "udp6", ...) is IPv6: by then the dialer has picked the address family.
+func isIPv6Network(network string) bool { return strings.HasSuffix(network, "6") }
+
+// DialIPOutsideTunnel dials addr — an IP address and port the caller resolved
+// itself — over the physical network. No name lookup and nothing remembered
+// of the host: the API client in winbridge resolves our API with its own cache
+// (its addresses must not join ResolvedHostIPs, whose routes every connect
+// installs), and its connections are not VK's to count as heard
+// (vkConnsHeard). Our server's credentials take it past our tunnel in VPN mode
+// (APIOurTunnel.Outside), its API and its mirror alike.
+//
+// The socket itself is bound to the physical interface, and no bypass route
+// is installed: a /32 stays until the tunnel's routes go, and with it every
+// other application's traffic to that address left past the VPN for the rest
+// of the session. The mirror sits behind a CDN whose addresses serve many
+// other sites — one request through it would have taken all of them out of
+// the tunnel. Bound, only this socket leaves, as Android's protect() lets one
+// socket out. A router that cannot name the interface gets the dial refused:
+// into the tunnel it would go through the tunnel, which is not what the caller
+// asked for, and a route is what this is to avoid.
+func DialIPOutsideTunnel(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if net.ParseIP(host) == nil {
+		return nil, fmt.Errorf("%s is not an IP address", host)
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	bypassMu.RLock()
+	r := bypassRouter
+	bypassMu.RUnlock()
+	if r != nil {
+		// Our VPN routes are up (SOCKS mode sets no router: a plain socket
+		// leaves over the physical network anyway).
+		pr, ok := r.(PhysicalInterfaceRouter)
+		if !ok {
+			return nil, fmt.Errorf("%w: the router cannot name the physical interface", errBypassRoute)
+		}
+		index, ok := pr.PhysicalInterfaceIndex()
+		if !ok {
+			return nil, fmt.Errorf("%w: no physical interface known", errBypassRoute)
+		}
+		dialer.Control = func(network, _ string, c syscall.RawConn) error {
+			if err := bindSocketToInterface(c, network, index); err != nil {
+				return fmt.Errorf("%w: bind to interface %d: %w", errBypassRoute, index, err)
+			}
+			return nil
+		}
+	}
+	return dialer.DialContext(ctx, network, addr)
 }
 
 // DialOutsideTunnel is a DialContext for hosts that must be reached over the

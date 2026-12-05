@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/wgkeybot/windows/pkg/connlink"
@@ -54,16 +53,17 @@ func PrepareImport(raw string) (*Fetched, error) {
 // initError переводит отказ /api/v1/init на язык того, что с ним делать.
 func initError(err error) error {
 	var status *statusError
-	var transport *url.Error
+	var unreachable *unreachableError
 	switch {
 	case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrSubscriptionExpired):
 		return errTokenRefused
 	case errors.As(err, &status) && status.code == http.StatusNotFound:
 		return errTokenNotFound
-	case errors.As(err, &transport):
-		// Без адреса запроса: в нём токен.
-		return fmt.Errorf("Не удалось связаться с сервером: %w.\n\nЕсли сервер недоступен, в боте на экране устройства "+
-			"нажмите «🆘 Страница не открывается» и вставьте сюда ссылку с конфигом: она импортируется без сервера.", transport.Err)
+	case errors.As(err, &unreachable):
+		// Не дошли ни адрес API, ни зеркало, ни DNS-туннель. Адреса запроса в
+		// ошибке нет: в нём токен.
+		return fmt.Errorf("%w.\n\nЕсли сервер недоступен, в боте на экране устройства "+
+			"нажмите «🆘 Страница не открывается» и вставьте сюда ссылку с конфигом: она импортируется без сервера.", unreachable)
 	}
 	return err
 }

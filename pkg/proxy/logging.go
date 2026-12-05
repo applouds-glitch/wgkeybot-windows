@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wgkeybot/windows/pkg/dnstun"
 )
 
 // Logging: SetLogFilePath перенаправляет вывод в файл; без пути — stderr.
@@ -56,7 +58,10 @@ func logf(format string, args ...any) {
 	logMu.Lock()
 	defer logMu.Unlock()
 	ts := time.Now().In(logLoc).Format("15:04:05.000")
-	line := fmt.Sprintf("[%s] %s\n", ts, stripNUL(fmt.Sprintf(format, args...)))
+	// The API's mirror is masked in the source (dnstun.BuiltinMirror), and a
+	// journal sent to support would hand it out: a lookup or a dial of it names
+	// it (Android 96161dda, seen on the Pixel 2026-12-05).
+	line := fmt.Sprintf("[%s] %s\n", ts, stripNUL(dnstun.RedactMirror(fmt.Sprintf(format, args...))))
 	if logFile != nil {
 		_, _ = logFile.WriteString(line)
 	} else {

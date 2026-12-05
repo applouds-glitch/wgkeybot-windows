@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -276,21 +275,26 @@ func (e *UpgradeRequiredError) Error() string {
 	return "требуется обновление приложения"
 }
 
-// apiResolver резолвит хосты control-plane (key.shadowgate.online) через
-// закалённый резолвер прокси (UDP→DoH→DoT-фолбэк) вместо системного DNS.
-// Это снимает зависимость от роутерного DNS: при его таймауте запрос всё равно
-// уходит на Yandex/Google (в т.ч. поверх DoH/DoT, если UDP/53 режут).
-// Кэш отдельный от bootstrap-кэша прокси — лукапы API не попадают в
-// ResolvedHostIPs() и не порождают лишних bypass-маршрутов.
+// apiResolver резолвит хосты control-plane (key.shadowgate.online и зеркало
+// API) через закалённый резолвер прокси (UDP→DoH→DoT-фолбэк) вместо
+// системного DNS. Это снимает зависимость от роутерного DNS: при его таймауте
+// запрос всё равно уходит на Yandex/Google (в т.ч. поверх DoH/DoT, если UDP/53
+// режут). Кэш отдельный от bootstrap-кэша прокси — лукапы API не попадают в
+// ResolvedHostIPs() и не порождают лишних bypass-маршрутов: в режиме VPN
+// запросы к API и зеркалу идут через туннель.
 var apiResolver = proxy.NewDnsCache()
 
-// apiClient — общий HTTP-клиент для запросов к API. DialContext подменяет
-// резолвинг на apiResolver; TLS (SNI/проверка серта) при этом по-прежнему идёт
-// по имени хоста из URL, а не по IP, потому что http.Transport накладывает TLS
-// поверх уже установленного TCP-соединения.
+// apiClient — HTTP-клиент прямых запросов к API и к его зеркалу (apiDirect).
+// DialContext подменяет резолвинг на apiResolver; TLS (SNI/проверка серта) при
+// этом по-прежнему идёт по имени хоста из URL, а не по IP, потому что
+// http.Transport накладывает TLS поверх уже установленного TCP-соединения.
+// Запрос целиком ограничивает proxy.APIClient (3 с); Timeout — только страховка.
 var apiClient = &http.Client{
 	Timeout: 15 * time.Second,
 	Transport: &http.Transport{
+		// Запросов к API — единицы за день, а соединение, открытое до
+		// подключения VPN, после него ведёт в никуда и съело бы все 3 с пути.
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -309,53 +313,57 @@ var apiClient = &http.Client{
 	},
 }
 
-// apiGet выполняет GET-запрос к API с заголовками X-App-Version и Authorization.
-// Транспортные сбои (DNS/dial/TLS/timeout) — транзиентные, поэтому запрос
-// повторяется с коротким backoff. Любой HTTP-ответ (включая 401/426/4xx/5xx)
-// детерминирован и возвращается без ретрая.
-func apiGet(urlStr, accessToken string) ([]byte, error) {
-	const maxAttempts = 3
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		req, err := http.NewRequest(http.MethodGet, urlStr, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("X-App-Version", strings.SplitN(AppVersion, "-", 2)[0])
-		if accessToken != "" {
-			req.Header.Set("Authorization", "Bearer "+accessToken)
-		}
+// unreachableError — до API не дошёл ни один путь: ни его адрес, ни зеркало,
+// ни DNS-туннель (proxy.APIClient). cause — неудача первого пути, без URL (в
+// пути /api/v1/init — токен) и без имени зеркала.
+type unreachableError struct{ cause error }
 
-		resp, err := apiClient.Do(req)
-		if err != nil {
-			// Транспортный сбой — сервер не ответил. Повторяем (0.5s, 1s).
-			lastErr = err
-			if attempt < maxAttempts {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-			}
-			continue
-		}
-
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusUnauthorized:
-			return nil, unauthorizedError(body)
-		case http.StatusUpgradeRequired:
-			var j struct {
-				DownloadURL string `json:"download_url"`
-			}
-			json.Unmarshal(body, &j)
-			return nil, &UpgradeRequiredError{DownloadURL: j.DownloadURL}
-		default:
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return nil, &statusError{code: resp.StatusCode, body: strings.TrimSpace(string(body))}
-			}
-			return body, nil
-		}
+func (e *unreachableError) Error() string {
+	if errors.Is(e.cause, proxy.ErrAPINoAnswer) {
+		return "Не удалось связаться с сервером: он не ответил"
 	}
-	return nil, lastErr
+	return "Не удалось связаться с сервером: " + e.cause.Error()
+}
+
+func (e *unreachableError) Unwrap() error { return e.cause }
+
+// apiGet выполняет GET path у API с заголовками X-App-Version и Authorization:
+// адрес API, затем зеркало (по 3 с), затем — только при опущенном туннеле —
+// DNS-туннель (proxy.APIClient, порт Android ApiClient.request). Раньше запрос
+// трижды повторялся по одному адресу с таймаутом 15 с: под белым списком это
+// почти минута ожидания впустую. Любой HTTP-ответ (401/426/404/5xx) — слово
+// сервера, с какого бы пути он ни пришёл, и разбирается одинаково.
+func apiGet(path, accessToken string) ([]byte, error) {
+	headers := map[string]string{
+		"Accept":        "application/json",
+		"X-App-Version": strings.SplitN(AppVersion, "-", 2)[0],
+	}
+	if accessToken != "" {
+		headers["Authorization"] = "Bearer " + accessToken
+	}
+	answer, err := apiRoute().Get(context.Background(), path, headers)
+	if err != nil {
+		var unreachable *proxy.APIUnreachableError
+		if errors.As(err, &unreachable) {
+			return nil, &unreachableError{cause: unreachable.Err}
+		}
+		return nil, err
+	}
+	switch body := answer.Body; answer.Status {
+	case http.StatusUnauthorized:
+		return nil, unauthorizedError(body)
+	case http.StatusUpgradeRequired:
+		var j struct {
+			DownloadURL string `json:"download_url"`
+		}
+		json.Unmarshal(body, &j)
+		return nil, &UpgradeRequiredError{DownloadURL: j.DownloadURL}
+	default:
+		if answer.Status < 200 || answer.Status >= 300 {
+			return nil, &statusError{code: answer.Status, body: strings.TrimSpace(string(body))}
+		}
+		return body, nil
+	}
 }
 
 // Fetched — то, что control plane отдаёт вместе с конфигом.
@@ -370,7 +378,7 @@ type Fetched struct {
 // InitFromToken выполняет первичный импорт по одноразовому токену.
 // Возвращает конфиг и access_token для последующих вызовов FetchConfig.
 func InitFromToken(token string) (*Fetched, error) {
-	body, err := apiGet(apiBaseURL+"/api/v1/init/"+token, "")
+	body, err := apiGet("/api/v1/init/"+token, "")
 	if err != nil {
 		return nil, initError(err)
 	}
@@ -394,7 +402,7 @@ func InitFromToken(token string) (*Fetched, error) {
 
 // FetchConfig обновляет конфиг по сохранённому access_token.
 func FetchConfig(accessToken string) (*Fetched, error) {
-	body, err := apiGet(apiBaseURL+"/api/v1/config", accessToken)
+	body, err := apiGet("/api/v1/config", accessToken)
 	if err != nil {
 		return nil, err
 	}

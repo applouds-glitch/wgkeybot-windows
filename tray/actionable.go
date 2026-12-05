@@ -29,6 +29,11 @@ const (
 // удалось, и предлагает то, что может помочь, если это известно.
 func (a *App) explainConnectError(err error) {
 	const title = "Ошибка подключения"
+	// VK не отвечает в этой сети, или релеи не провели ничего и по UDP, и по
+	// TCP: резервный режим (reserve.go). После одного UDP — TCP, как раньше.
+	if a.offerReserveMode(err) {
+		return
+	}
 	switch {
 	case winbridge.SuggestsRelayTCP(err):
 		if AskYesNo(title, err.Error()+"\n\nПереключить транспорт до релеев на TCP и подключиться снова?") {
@@ -37,6 +42,10 @@ func (a *App) explainConnectError(err error) {
 		}
 	case winbridge.NeedsVKSignIn(err):
 		a.offerVKSignIn(title, err)
+	case winbridge.ServerCredsFailed(err):
+		// Наш сервер не дал доступа к звонкам VK: свой аккаунт VK от него не
+		// зависит (vkaccess.go).
+		a.offerOwnVKAccount(title, err)
 	case winbridge.NeedsFreshConfig(err):
 		if AskYesNo(title, err.Error()+"\n\nОбновить конфиг сейчас? Если на сервере уже новый, сразу подключимся.") {
 			a.refreshThenConnect()

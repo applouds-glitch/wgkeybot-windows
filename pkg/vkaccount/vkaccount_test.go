@@ -93,6 +93,63 @@ func TestParseCDPCookies(t *testing.T) {
 	}
 }
 
+// Ответ Runtime.evaluate на navigator.userAgent — строка браузера, с которой
+// вошли; всё, что не она, — никакого браузера, и прокси идёт со своей
+// идентичностью.
+func TestParseCDPUserAgent(t *testing.T) {
+	const edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+	if got := ParseCDPUserAgent(`{"result":{"type":"string","value":"` + edge + `"}}`); got != edge {
+		t.Fatalf("got %q", got)
+	}
+	if got := ParseCDPUserAgent(`{"result":{"type":"string","value":"  ` + edge + ` "}}`); got != edge {
+		t.Fatalf("padded: %q", got)
+	}
+	for name, raw := range map[string]string{
+		"exception":   `{"result":{"type":"object","subtype":"error"},"exceptionDetails":{"text":"Uncaught"}}`,
+		"not string":  `{"result":{"type":"undefined"}}`,
+		"empty":       `{"result":{"type":"string","value":" "}}`,
+		"broken":      `{"result":{"type":"string","value":"Mozilla`,
+		"header":      `{"result":{"type":"string","value":"Mozilla/5.0\r\nX-Evil: 1"}}`,
+		"too long":    `{"result":{"type":"string","value":"` + strings.Repeat("x", 513) + `"}}`,
+		"nothing":     ``,
+		"exception 2": `{"result":{"type":"string","value":"` + edge + `"},"exceptionDetails":{"text":"x"}}`,
+	} {
+		if got := ParseCDPUserAgent(raw); got != "" {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// Порт Android VkAccountTest (6491722d): вход называется без кук в имени.
+func TestSignInTag(t *testing.T) {
+	tag := SignInTag("remixsid=1_abc; p=xyz")
+	if len(tag) != 16 || strings.Trim(tag, "0123456789abcdef") != "" {
+		t.Fatalf("tag %q", tag)
+	}
+	if tag != SignInTag("remixsid=1_abc; p=xyz") || tag == SignInTag("remixsid=1_abc; p=xyz2") {
+		t.Fatal("the same sign-in must give the same tag, another — another")
+	}
+	if strings.Contains(tag, "abc") || strings.Contains(tag, "xyz") {
+		t.Fatalf("tag %q carries the cookies", tag)
+	}
+}
+
+// Звонок, сверенный при этом входе, берётся без VK; при другом входе, без
+// входа или без ссылки — нет.
+func TestOwnCallCheckedUnder(t *testing.T) {
+	const cookie = "remixsid=1_abc; p=xyz"
+	call := OwnCall{Link: "https://vk.com/call/join/Hash", User: "u", SignIn: SignInTag(cookie)}
+	if !call.CheckedUnder(cookie) {
+		t.Fatal("the sign-in it was checked under")
+	}
+	if call.CheckedUnder("remixsid=2; p=xyz") || call.CheckedUnder("") {
+		t.Fatal("another sign-in, or none")
+	}
+	if (OwnCall{SignIn: SignInTag(cookie)}).CheckedUnder(cookie) {
+		t.Fatal("no link is no call")
+	}
+}
+
 func TestSignedInPage(t *testing.T) {
 	for raw, want := range map[string]bool{
 		"https://vk.ru/feed":                    true,

@@ -54,6 +54,21 @@ const (
 	// или заморожен (error 18, startVKAccountBanned). Terminal: нужен вход в
 	// другой аккаунт.
 	ReadyStatusVKAccountBanned ReadyStatus = 8
+	// ReadyStatusServerCredsUnauthorized — креды берутся у нашего сервера
+	// (Config.CredsSource, server_creds.go), а он не обслуживает сессию
+	// приложения: 401 — сессия неизвестна или кончилась подписка
+	// (startServerCredsUnauthorized). Terminal: повтор спросит то же.
+	ReadyStatusServerCredsUnauthorized ReadyStatus = 9
+	// ReadyStatusServerCredsUnavailable — креды нашего сервера, и ни одна
+	// группа их не получила: у него нет готовых, он ограничивает выдачу (429,
+	// 503) или старт истёк без единого креда (startServerCredsUnavailable). Не
+	// терминальный.
+	ReadyStatusServerCredsUnavailable ReadyStatus = 10
+	// ReadyStatusServerUnreachable — креды нашего сервера, и ни одна группа не
+	// получила от него ответа ни одним путём: ни напрямую, ни через зеркало, ни
+	// через DNS-туннель (startServerUnreachable) — эта сеть не пускает. Не
+	// терминальный.
+	ReadyStatusServerUnreachable ReadyStatus = 11
 )
 
 // Config — параметры TURN-прокси + WireGuard для Windows-клиента.
@@ -82,6 +97,12 @@ type Config struct {
 	// Обфускация WRAP
 	WrapKey string `json:"wrap_key,omitempty"`
 
+	// DNSMode — «Резервный» режим (порт Android 27766611, dns_transport.go,
+	// dns_mode.go): WireGuard через DNS-туннель и наш шлюз до TURN-прокси
+	// сервера конфига (PeerAddr, WrapKey) вместо релеев VK. VK, кредов,
+	// капчи и VKLink ему не нужно.
+	DNSMode bool `json:"dns_mode,omitempty"`
+
 	// DNS и fallback
 	SystemDNS []string `json:"system_dns,omitempty"`
 
@@ -90,6 +111,16 @@ type Config struct {
 	// пускает в звонки анонимно, и креды TURN берутся от имени аккаунта. Не
 	// сериализуется и не логируется: это ключ от аккаунта VK пользователя.
 	VKAccount string `json:"-"`
+	// VKAccountUA — User-Agent окна WebView2, в котором пользователь вошёл в VK
+	// (winbridge/vklogin_windows.go): с ним и ClientHello того же Chrome идут
+	// все запросы от имени аккаунта (vkAccountIdentity). "" — идентичность
+	// сессии, как до этого поля. Не секрет, но приходит вместе с VKAccount и,
+	// как он, не сериализуется.
+	VKAccountUA string `json:"-"`
+	// CredsSource — откуда креды TURN этого старта: свой аккаунт VK (нулевое
+	// значение) или наш сервер (server_creds.go) с сессией приложения. Не
+	// сериализуется и не логируется: в нём токен сессии.
+	CredsSource CredsSource `json:"-"`
 }
 
 // WireGuardConfig — параметры для wgTurnOn / IpcSet.
@@ -144,11 +175,15 @@ type Tunnel struct {
 	// (peer_conflict.go): живёт с WireGuard-устройством, переживает
 	// перезапуски транспорта. nil до startDevice.
 	conflict *peerConflict
+
+	// dns — резервный режим (cfg.DNSMode, dns_mode.go): транспорт через
+	// DNS-туннель вместо TURN-прокси.
+	dns dnsModeState
 }
 
 // NewTunnel создаёт Tunnel из Config. Не делает сетевых вызовов.
 func NewTunnel(cfg Config) (*Tunnel, error) {
-	if cfg.VKLink == "" {
+	if cfg.VKLink == "" && !cfg.DNSMode {
 		return nil, errors.New("vk_link is empty")
 	}
 	if cfg.StreamsTotal == 0 {
@@ -201,6 +236,10 @@ func (t *Tunnel) StartBootstrap() {
 	if t.stopped {
 		return
 	}
+	if t.cfg.DNSMode {
+		t.startDNSGeneration()
+		return
+	}
 	t.startGeneration(false)
 }
 
@@ -240,6 +279,8 @@ func (t *Tunnel) startGeneration(keepDNS bool) *bootState {
 			OnListen:        t.publishListenAddr,
 			KeepDNSCache:    keepDNS,
 			VKAccount:       cfg.VKAccount,
+			VKAccountUA:     cfg.VKAccountUA,
+			CredsSource:     cfg.CredsSource,
 		})
 		close(b.ready)
 	}()
@@ -281,6 +322,10 @@ func (t *Tunnel) SetRelayOverTCP(overTCP bool) (changed bool, err error) {
 		return false, nil
 	}
 	t.cfg.UseUDP = !overTCP
+	if t.cfg.DNSMode {
+		// No relays in the reserve mode: the choice is the next standard start's.
+		return false, nil
+	}
 	if overTCP {
 		turnLog("[PROXY] Relay transport is now TCP — restarting the TURN transport under the live WireGuard")
 	} else {
@@ -298,6 +343,9 @@ func (t *Tunnel) RelaysOverTCP() bool {
 
 // restartTransportLocked — RestartTransport под lifeMu.
 func (t *Tunnel) restartTransportLocked(dropCredentials bool) error {
+	if t.cfg.DNSMode {
+		return t.restartDNSTransportLocked()
+	}
 	if t.stopped {
 		return errors.New("tunnel is stopped")
 	}
@@ -330,6 +378,9 @@ func (t *Tunnel) WaitReady(timeout time.Duration) ReadyStatus {
 // «Отключить» во время подключения ждало весь таймаут — Connect держит
 // Manager.mu, и teardown стоял на нём до 90 с.
 func (t *Tunnel) WaitReadyContext(ctx context.Context, timeout time.Duration) ReadyStatus {
+	if t.cfg.DNSMode {
+		return t.waitDNSMode(ctx, timeout)
+	}
 	t.mu.RLock()
 	b := t.boot
 	t.mu.RUnlock()
@@ -361,6 +412,11 @@ wait:
 			if vkUnreachableSoFar() {
 				return ReadyStatusVKUnreachable
 			}
+			// На кредах нашего сервера VK не спрашивался вовсе: старт без
+			// единого креда — о сервере, а не «VK не отвечает».
+			if serverCredsMissingSoFar() {
+				return ReadyStatusServerCredsUnavailable
+			}
 			return ReadyStatusError
 		case <-ctx.Done():
 			return ReadyStatusError
@@ -381,6 +437,9 @@ wait:
 // PendingCaptchaURL), а ожидание просто продолжается. started=false — ни того,
 // ни другого до timeout или отмены ctx.
 func (t *Tunnel) WaitStartedContext(ctx context.Context, timeout time.Duration) (status ReadyStatus, started bool) {
+	if t.cfg.DNSMode {
+		return t.dnsModeStarted()
+	}
 	t.mu.RLock()
 	b := t.boot
 	t.mu.RUnlock()
@@ -420,6 +479,12 @@ func (b *bootState) status() ReadyStatus {
 		return ReadyStatusVKAccountRejected
 	case startVKAccountBanned:
 		return ReadyStatusVKAccountBanned
+	case startServerCredsUnauthorized:
+		return ReadyStatusServerCredsUnauthorized
+	case startServerCredsUnavailable:
+		return ReadyStatusServerCredsUnavailable
+	case startServerUnreachable:
+		return ReadyStatusServerUnreachable
 	default:
 		return ReadyStatusError
 	}
@@ -524,6 +589,9 @@ func (t *Tunnel) startDevice(tunDev tun.Device, uapiConfig string) error {
 	t.wgKeepalive = sender
 	t.conflict = thinned.watch
 	t.mu.Unlock()
+	// Our tunnel is up: our server's credentials go through it now, and never
+	// through the DNS tunnel (our_tunnel.go).
+	noteOurWireGuard(t)
 	return nil
 }
 
@@ -563,11 +631,16 @@ func (t *Tunnel) Stop() {
 		t.wgKeepalive = nil
 		t.mu.Unlock()
 		t.lifeMu.Unlock()
+		forgetOurWireGuard(t)
 
 		if b != nil {
 			b.cancel()
 		}
-		StopProxy()
+		if t.cfg.DNSMode {
+			t.stopDNSMode()
+		} else {
+			StopProxy()
+		}
 		// Blocks until an already-started send returns, so the device is never
 		// closed underneath one.
 		clearWireGuardKeepaliveSender(sender)
@@ -590,12 +663,24 @@ func (t *Tunnel) ListenAddr() string {
 }
 
 // PendingCaptchaURL — URL slider-captcha если PoW не сработал. Иначе "".
-func (t *Tunnel) PendingCaptchaURL() string { return PendingCaptchaURL() }
+// В резервном режиме капчи нет: VK он не спрашивает.
+func (t *Tunnel) PendingCaptchaURL() string {
+	if t.cfg.DNSMode {
+		return ""
+	}
+	return PendingCaptchaURL()
+}
 
 // TurnFatalReason возвращает причину, по которой все воркеры сессии сдались,
 // или "" пока у туннеля есть транспорт. Опрашивается winbridge в двух точках:
-// в цикле WaitReady на подключении и в тике watchdog'а уже после него.
-func (t *Tunnel) TurnFatalReason() string { return turnFatalReason() }
+// в цикле WaitReady на подключении и в тике watchdog'а уже после него. В
+// резервном режиме TURN нет — и вердикта прошлой TURN-сессии тоже.
+func (t *Tunnel) TurnFatalReason() string {
+	if t.cfg.DNSMode {
+		return ""
+	}
+	return turnFatalReason()
+}
 
 // PathSilence — сколько путь до релеев молчит, когда потоки это знают:
 // найденная темнота пути (dark_scout.go); ноль, пока её нет — простой туннель,
@@ -603,6 +688,9 @@ func (t *Tunnel) TurnFatalReason() string { return turnFatalReason() }
 // прокси (как -1 у Android): темнота, найденная остановленным или отменённым
 // поколением, держала бы сторожа в HOLD, хотя дозваниваться в неё уже некому.
 func (t *Tunnel) PathSilence() time.Duration {
+	if t.cfg.DNSMode {
+		return 0 // релеев, которые могли бы молчать, в резервном режиме нет
+	}
 	set := activeStreams.Load()
 	if set == nil {
 		return 0
@@ -614,8 +702,15 @@ func (t *Tunnel) PathSilence() time.Duration {
 func (t *Tunnel) SolveCaptcha(answer string) { PublishCaptchaAnswer(answer) }
 
 // OnNetworkChange сбрасывает DNS-кеш и пересоздаёт HTTP-соединения.
-// Вызывается когда Windows обнаруживает смену физической сети.
-func (t *Tunnel) OnNetworkChange() { NotifyNetworkChange() }
+// Вызывается когда Windows обнаруживает смену физической сети. В резервном
+// режиме — новый поток через DNS-туннель новой сети (dns_mode.go).
+func (t *Tunnel) OnNetworkChange() {
+	if t.cfg.DNSMode {
+		t.dnsModeNetworkMoved()
+		return
+	}
+	NotifyNetworkChange()
+}
 
 // Wake сообщает потокам, что сеть у хоста снова есть: каждый спрашивает релей,
 // жива ли его аллокация (alloc_check.go), и слушает эхо пробы (wake_probe.go) —
@@ -625,6 +720,12 @@ func (t *Tunnel) OnNetworkChange() { NotifyNetworkChange() }
 // вернулся или сменился — тогда ответ получить можно. Поток, родившийся после
 // вызова, его не обслуживает (newWakeWatch).
 func (t *Tunnel) Wake(why string) {
+	if t.cfg.DNSMode {
+		// Relays to ask there are none: the transport hears the network's
+		// return and moves on its own (dns_transport.go).
+		t.excusePeerConflict()
+		return
+	}
 	turnLog("[PROXY] host wake (%s) — the streams ask their relays", why)
 	t.excusePeerConflict()
 	broadcastHostWake()
@@ -664,7 +765,12 @@ func (t *Tunnel) IpcGet() (string, error) {
 // ActiveTURNAddrs возвращает все уникальные адреса TURN-серверов из кеша учётных данных.
 // Вызывается после WaitReady для получения динамически резолвленных IP-адресов,
 // которым нужны bypass-маршруты до установки VPN-маршрутов.
-func (t *Tunnel) ActiveTURNAddrs() []string { return ActiveTURNAddrs() }
+func (t *Tunnel) ActiveTURNAddrs() []string {
+	if t.cfg.DNSMode {
+		return nil // релеев VK в резервном режиме нет
+	}
+	return ActiveTURNAddrs()
+}
 
 // AuthBypassIPs возвращает IP control-plane хостов (VK/OK auth): и тех, что
 // зарезолвились при bootstrap, и фиксированного списка authHosts, который
@@ -673,6 +779,9 @@ func (t *Tunnel) ActiveTURNAddrs() []string { return ActiveTURNAddrs() }
 // bypass-маршруты мимо VPN — иначе ре-фетч credentials после поднятия туннеля
 // уходит в сам туннель и виснет.
 func (t *Tunnel) AuthBypassIPs(ctx context.Context) []string {
+	if t.cfg.DNSMode {
+		return nil // в VK резервный режим не ходит
+	}
 	ResolveAuthHosts(ctx)
 	return ResolvedHostIPs()
 }

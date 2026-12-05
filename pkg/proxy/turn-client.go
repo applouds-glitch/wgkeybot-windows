@@ -115,6 +115,10 @@ type stream struct {
 	// were hearing (relay_heard_by_others.go); from flowFailsBeforeAvoid on it
 	// dials that relay last.
 	flowFails atomic.Pointer[flowFailRun]
+	// peerSilentBehind is the relay of the attempt's session if its handshake
+	// failed after the relay granted the peer permission: evidence that the
+	// peer is silent (peer_silence.go). Set by runSession, taken by runWorker.
+	peerSilentBehind atomic.Pointer[string]
 	// pathProofs counts the sessions of this stream that carried a round trip
 	// through their relay, for its worker to tell whether a proof since its
 	// attempt began was its own (path_revival.go).
@@ -1641,6 +1645,12 @@ type StartProxyParams struct {
 	// VKAccount — Cookie-заголовок сессии VK, под которой этот старт берёт
 	// креды, когда VK не пускает анонимно (vk_account.go); "" без входа.
 	VKAccount string
+	// VKAccountUA — User-Agent браузера, в котором был этот вход
+	// (vkAccountIdentity); "" — идентичность сессии.
+	VKAccountUA string
+	// CredsSource — откуда креды этого старта: VK (нулевое значение) или наш
+	// сервер (server_creds.go). С нашим сервером вход в VK не используется.
+	CredsSource CredsSource
 }
 
 // StartProxy запускает TURN-прокси. Возвращает 0 при первом готовом стриме,
@@ -1651,6 +1661,10 @@ type StartProxyParams struct {
 // не провёл через релей ни одного круга (startRelaysCarryNothing).
 // -7, когда VK больше не принимает сессию аккаунта VK (startVKAccountRejected),
 // -8, когда аккаунт удалён, заблокирован или заморожен (startVKAccountBanned).
+// С кредами нашего сервера: -9 — он не обслуживает сессию приложения
+// (startServerCredsUnauthorized), -10 — он не дал кредов ни одной группе или
+// старт истёк без них (startServerCredsUnavailable), -11 — до него не дошёл ни
+// один путь (startServerUnreachable).
 func StartProxy(p StartProxyParams) int32 {
 	parent := p.Parent
 	if parent == nil {
@@ -1665,13 +1679,6 @@ func StartProxy(p StartProxyParams) int32 {
 	mode := p.Mode
 	peerType := p.PeerType
 	watchdogTimeout := p.WatchdogTimeout
-	extraRelays, badRelays := parseExtraRelays(p.ExtraRelays)
-	if len(badRelays) > 0 {
-		turnLog("[PROXY] ExtraRelays: skipping %v — not an IP address with an optional port", badRelays)
-	}
-	if len(extraRelays) > 0 {
-		turnLog("[PROXY] Extra relays carry the streams, each link's own are the reserve behind them: %v", extraRelays)
-	}
 
 	// ── WRAP key parsing ──────────────────────────────────────────────────────
 	var wrapKey []byte
@@ -1714,15 +1721,41 @@ func StartProxy(p StartProxyParams) int32 {
 	// one's: not before the claim above, or a start cancelled before it began
 	// would reset the running one's — its streams' path proofs among it.
 	networkGeneration := beginNetworkPathGeneration()
+	// Where its credentials come from (server_creds.go): VK as the signed-in
+	// account, or our server with the app's session — every start, so a change
+	// of source applies from the next. Before the extras: with our server's
+	// credentials the config's are not used (startExtraRelays).
+	applyCredsSource(p.CredsSource)
+	serverSrc, fromServer := serverCredsSource()
 	// The extras the moves read (relay_rest.go) are this proxy's.
+	extraRelays := startExtraRelays(p.ExtraRelays)
 	setExtraRelaysConfigured(extraRelays)
 	// And the VK session its fetches go out under when VK refuses anonymous
 	// joins (vk_account.go) — every start, so a sign-in or a sign-out applies
-	// from the next.
-	setVKAccountCookie(p.VKAccount)
+	// from the next. None with our server's credentials: that start does not
+	// go to VK as anyone.
+	vkCookie, vkUA := p.VKAccount, p.VKAccountUA
+	if fromServer {
+		vkCookie, vkUA = "", ""
+	}
+	setVKAccountCookie(vkCookie)
+	// With the browser it was signed in with: requests made as the account go
+	// out as that browser (vkAccountIdentity).
+	setVKAccountUserAgent(vkUA)
 	// The credentials the slots hold serve only the sign-in they were fetched
-	// under: a sign-out, or a sign-in as another session, drops them.
-	dropCredsOfAnotherSignIn(vkAccountKey(vkAccountCookieHeader()))
+	// under — or the app session, with our server's: a sign-out, a sign-in as
+	// another session, another source or another import drops them.
+	credsAccount := vkAccountKey(vkAccountCookieHeader())
+	if fromServer {
+		credsAccount = serverCredsKey(serverSrc.token)
+	}
+	dropCredsOfAnotherSignIn(credsAccount)
+	// And only our server's are kept on disk, under the app session's key.
+	if fromServer {
+		beginServerCredsStore(credsAccount)
+	} else {
+		beginServerCredsStore("")
+	}
 	if !p.KeepDNSCache {
 		clearTransientState() // flush DNS + HTTP without clearing credential caches
 	}
@@ -1748,6 +1781,9 @@ func StartProxy(p StartProxyParams) int32 {
 	// the streak only clears on a successful fetch, a single unsolvable-captcha
 	// episode would then make every later reconnect give up on its first error.
 	resetCaptchaLockout()
+	// Nor does a fetch that failed in the session before hold this one's
+	// pre-fetch back (credFailure): each start asks VK.
+	forgetCredFailures()
 
 	// ── Credential mode setup ─────────────────────────────────────────────────
 	turnLog("[PROXY] VK Link credential mode")
@@ -1759,9 +1795,16 @@ func StartProxy(p StartProxyParams) int32 {
 	// What the startup timeout below reports (startTimeoutCode): whether any
 	// credential reached this start — a cache hit counts — and whether VK sent a
 	// byte back over any connection since it began.
-	evidence := beginStartEvidence()
+	evidence := beginStartEvidenceFrom(fromServer)
+	// Where the credentials come from: VK, as the signed-in account, or our
+	// server, which mints them from accounts of its own (server_creds.go).
+	fetch := fetchVkCreds
+	if fromServer {
+		fetch = fetchServerCreds
+		turnLog("[PROXY] Credentials from our server, not VK")
+	}
 	globalGetCreds = func(ctx context.Context, lk string, streamID int) (string, string, []string, error) {
-		u, p, a, err := getCredsCached(ctx, lk, streamID, fetchVkCreds)
+		u, p, a, err := getCredsCached(ctx, lk, streamID, fetch)
 		if err == nil {
 			evidence.creds.Store(true)
 		}
@@ -1791,6 +1834,14 @@ func StartProxy(p StartProxyParams) int32 {
 		totalStreams += count
 	}
 	setStreamsPerCred(perCred)
+
+	// Our server's credentials an earlier process fetched for these links, for
+	// the slots that have none of their own: the server gives a device few a
+	// day, and a restart of the program used to spend one
+	// (server_creds_store.go). Only those of this app session.
+	if fromServer {
+		loadServerCreds(links, credsAccount, extraRelays, time.Now())
+	}
 
 	// Peer and WRAP are said once here rather than on every stream session:
 	// they cannot change until the next start.
@@ -1841,6 +1892,9 @@ func StartProxy(p StartProxyParams) int32 {
 	var accountBanned int32   // set to 1 if VK says that account is deleted or banned
 	var prefetchOk int32      // set to 1 if any group succeeds
 	var callUnavailable int32 // set to 1 if any group's call is dead/deleted/invalid link
+	var serverRefused int32   // set to 1 if our server will not serve the app's session
+	var serverEmpty int32     // groups our server gave no credential this time
+	var serverSilent int32    // of those, groups that got no answer from it at all
 	for i, lk := range links {
 		prefetchWg.Add(1)
 		go func(groupID int, link string) {
@@ -1848,7 +1902,16 @@ func StartProxy(p StartProxyParams) int32 {
 			_, _, _, prefetchErr := fetchCreds(ctx, link, groupID)
 			if prefetchErr != nil {
 				if ctx.Err() == nil {
-					if errors.Is(prefetchErr, errVKAccountBanned) {
+					if errors.Is(prefetchErr, errServerCredsUnauthorized) {
+						atomic.StoreInt32(&serverRefused, 1)
+						turnLog("[PROXY] Pre-fetch group %d: our server refuses the app's session — aborting", groupID)
+					} else if errors.Is(prefetchErr, errServerCredsUnavailable) {
+						atomic.AddInt32(&serverEmpty, 1)
+						if errors.Is(prefetchErr, errServerUnreachable) {
+							atomic.AddInt32(&serverSilent, 1)
+						}
+						turnLog("[PROXY] Pre-fetch group %d: no credential from our server: %v", groupID, prefetchErr)
+					} else if errors.Is(prefetchErr, errVKAccountBanned) {
 						atomic.StoreInt32(&accountBanned, 1)
 						turnLog("[PROXY] Pre-fetch group %d: VK says the signed-in account is deleted or banned — aborting", groupID)
 					} else if errors.Is(prefetchErr, errVKAccountRejected) {
@@ -1877,6 +1940,21 @@ func StartProxy(p StartProxyParams) int32 {
 		turnLog("[PROXY] Startup cancelled during the pre-fetch")
 		return -1
 	}
+	if atomic.LoadInt32(&serverRefused) == 1 {
+		cancel()
+		return startServerCredsUnauthorized
+	}
+	// Nothing from the server for any group: the workers would ask it again for
+	// the whole startup window — half a minute to learn what is known now.
+	if atomic.LoadInt32(&prefetchOk) == 0 && len(links) > 0 && int(atomic.LoadInt32(&serverEmpty)) == len(links) {
+		cancel()
+		if atomic.LoadInt32(&serverSilent) == atomic.LoadInt32(&serverEmpty) {
+			turnLog("[PROXY] Our server could not be reached for any group — aborting startup")
+			return startServerUnreachable
+		}
+		turnLog("[PROXY] Our server gave no credential to any group — aborting startup")
+		return startServerCredsUnavailable
+	}
 	// A refusal of the signed-in VK account before CALL_REQUIRES_AUTH, which
 	// it carries too: the tray needs not just a sign-in but a new one (-7) or
 	// one to another account (-8).
@@ -1897,6 +1975,14 @@ func StartProxy(p StartProxyParams) int32 {
 		cancel()
 		return -4 // distinct code: dead call — no retry/captcha can recover it
 	}
+
+	// A failed pre-fetch holds the workers back no more than it used to: the
+	// first of a group's workers fetches at once — the retry the pre-fetch's
+	// failure line promises, and the only chance of credentials before the
+	// startup timeout below — and its failure, not the pre-fetch's, starts the
+	// slot's backoff for the rest (credFailure). After a failed pre-fetch, one
+	// trip more per group, where there used to be one more per stream.
+	forgetCredFailures()
 
 	// ── Launch groups ─────────────────────────────────────────────────────────
 	_, okChan, done, err := StartTunnelGroups(ctx, packetLc, TunnelGroupsConfig{
@@ -1930,6 +2016,12 @@ func StartProxy(p StartProxyParams) int32 {
 	}
 	turnMutex.Unlock()
 
+	// Our server's credentials state their end: their successors are fetched
+	// ahead of it, not when the relays refuse them (server_creds.go).
+	if fromServer {
+		go renewServerCredsAhead(ctx, links, fetch)
+	}
+
 	// Startup timeout: if no stream proves its data plane within this window,
 	// the server is unreachable or the transport is being blocked. Bail out so
 	// the UI can surface a "failed to connect" state instead of spinning forever.
@@ -1946,8 +2038,10 @@ func StartProxy(p StartProxyParams) int32 {
 		turnLog("[PROXY] Startup cancelled")
 		return -1
 	case <-time.After(startupTimeout):
-		code := startTimeoutCode(evidence.creds.Load(), evidence.vkHeard(), evidence.relaysCarriedNothing())
+		code := evidence.timeoutCode()
 		switch code {
+		case startServerCredsUnavailable:
+			turnLog("[PROXY] Startup timeout — no credential from our server reached this start")
 		case startVKUnreachable:
 			turnLog("[PROXY] Startup timeout — no credentials, and VK never sent a byte back over this network since the start began")
 		case startRelaysCarryNothing:

@@ -61,13 +61,20 @@ type startEvidence struct {
 	creds     atomic.Bool
 	allocated atomic.Bool // a relay granted this start an allocation
 	captcha   atomic.Bool // the start asked for a captcha
+	// fromServer: the start takes its credentials from our server
+	// (server_creds.go), and VK's silence is not the question.
+	fromServer bool
 }
 
 var currentStart atomic.Pointer[startEvidence]
 
 // beginStartEvidence starts the evidence of a proxy start.
-func beginStartEvidence() *startEvidence {
-	e := &startEvidence{heardAt: vkConnsHeard.Load(), began: time.Now()}
+func beginStartEvidence() *startEvidence { return beginStartEvidenceFrom(false) }
+
+// beginStartEvidenceFrom starts the evidence of a proxy start whose credentials
+// come from our server (fromServer) or from VK.
+func beginStartEvidenceFrom(fromServer bool) *startEvidence {
+	e := &startEvidence{heardAt: vkConnsHeard.Load(), began: time.Now(), fromServer: fromServer}
 	currentStart.Store(e)
 	return e
 }
@@ -105,7 +112,24 @@ func (e *startEvidence) relaysCarriedNothing() bool {
 // startVKUnreachable.
 func vkUnreachableSoFar() bool {
 	e := currentStart.Load()
-	return e != nil && startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing()) == startVKUnreachable
+	return e != nil && !e.fromServer && startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing()) == startVKUnreachable
+}
+
+// serverCredsMissingSoFar reports whether the running start takes its
+// credentials from our server and has had none yet: VK is not asked at all, so
+// its silence says nothing (iOS «2026-12-03 (69)»).
+func serverCredsMissingSoFar() bool {
+	e := currentStart.Load()
+	return e != nil && e.fromServer && !e.creds.Load()
+}
+
+// timeoutCode is startTimeoutCode for this start: one on our server's
+// credentials that got none is about the server, not VK.
+func (e *startEvidence) timeoutCode() int32 {
+	if e.fromServer && !e.creds.Load() {
+		return startServerCredsUnavailable
+	}
+	return startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing())
 }
 
 // startTimeoutCode is the code for a start whose window closed without a
@@ -130,3 +154,23 @@ const startVKAccountRejected int32 = -7
 // startVKAccountBanned: VK says the signed-in account is deleted or banned
 // (errVKAccountBanned). Like -7, except the tray asks for another account.
 const startVKAccountBanned int32 = -8
+
+// startServerCredsUnauthorized: the user takes credentials from our server
+// (server_creds.go), and it will not serve the app's session — unknown, or its
+// subscription ran out (errServerCredsUnauthorized). No retry asks otherwise.
+// Android ec43ebfb calls it -8, the code this port gave startVKAccountBanned,
+// so here it is -9 (the codes after the account's, as on iOS).
+const startServerCredsUnauthorized int32 = -9
+
+// startServerCredsUnavailable: credentials from our server, and it gave none to
+// any group: nothing ready to hand out, or a throttle (errServerCredsUnavailable)
+// — or the start's window closed without a credential at all. The tray says so
+// instead of "VK does not answer". Android's -9.
+const startServerCredsUnavailable int32 = -10
+
+// startServerUnreachable: credentials from our server, and no group got an
+// answer from it at all, directly, at the mirror or through the DNS tunnel
+// (errServerUnreachable): this network does not let us through. Unlike -10 the
+// text names another network or the user's own VK account, not "later".
+// Android 27766611's -10.
+const startServerUnreachable int32 = -11

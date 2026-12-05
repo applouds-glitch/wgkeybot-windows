@@ -71,6 +71,12 @@ func setNetworkAvailable(validated bool) {
 	now := time.Now()
 	wasAvailable := networkAvailableLocked(now)
 	left := networkAvailability.androidValidated && !validated
+	// The reserve (DNS) mode's transport hears the transitions only, as the
+	// TURN gate does (dns_transport.go): a host that saw no gateway since the
+	// start keeps its stream. A non-blocking kick, so under the lock is fine.
+	if back := !networkAvailability.androidValidated && validated; left || back {
+		dnsTransportNetworkAvailable(validated)
+	}
 	if left {
 		networkAvailability.leftAt = now
 		networkAvailability.epoch++

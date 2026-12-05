@@ -7,9 +7,15 @@
 // VkAccount.cookieHeader(from:): WebView2 отдаёт куки списком с доменами
 // (CDP Network.getCookies), как WKHTTPCookieStore, а не строкой на URL, как
 // Android CookieManager. Без Windows-зависимостей — тестируется на хосте.
+//
+// Здесь же — то, что окно входа и подключение берут вместе с сессией: браузер,
+// с которого VK видел вход (UserAgentQuery), и свой звонок того, кто вошёл
+// (OwnCall, порт Android 6491722d и 09d1cd83).
 package vkaccount
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -96,4 +102,65 @@ func appliesTo(domain, host string) bool {
 // пробелом или «;» сломало бы заголовок.
 func usable(value string) bool {
 	return value != "" && value != "DELETED" && !strings.ContainsAny(value, " \t\r\n;")
+}
+
+// UserAgentQuery — параметры CDP Runtime.evaluate: User-Agent страницы, на
+// которой закончился вход, — тот, что видел VK. Прокси идёт с ним от имени
+// аккаунта и дальше (pkg/proxy vkAccountIdentity, Android 09d1cd83): иначе
+// вход был бы с одного браузера, а сессией пользовался бы другой — так
+// выглядит угнанная сессия. Как iOS, который берёт navigator.userAgent своего
+// WKWebView.
+const UserAgentQuery = `{"expression":"navigator.userAgent","returnByValue":true}`
+
+// maxUserAgent — длиннее User-Agent браузера не бывает; прокси такой и не
+// возьмёт (vkAccountIdentity).
+const maxUserAgent = 512
+
+// ParseCDPUserAgent — User-Agent из ответа Runtime.evaluate на UserAgentQuery
+// ({"result":{"type":"string","value":"…"}}), "" — если в ответе не он:
+// исключение, не строка, пусто, слишком длинно или с управляющими символами,
+// которые сломали бы заголовок.
+func ParseCDPUserAgent(raw string) string {
+	var out struct {
+		Result struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"result"`
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+	}
+	if json.Unmarshal([]byte(raw), &out) != nil || len(out.ExceptionDetails) > 0 || out.Result.Type != "string" {
+		return ""
+	}
+	ua := strings.TrimSpace(out.Result.Value)
+	if ua == "" || len(ua) > maxUserAgent || strings.IndexFunc(ua, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return ""
+	}
+	return ua
+}
+
+// SignInTag называет вход для OwnCall.SignIn (порт Android VkAccount.signInTag,
+// 6491722d): тот же Cookie-заголовок — та же строка, а куки по ней не
+// восстановить.
+func SignInTag(cookieHeader string) string {
+	sum := sha256.Sum256([]byte("wgkeybot vk sign-in\x00" + cookieHeader))
+	return hex.EncodeToString(sum[:8])
+}
+
+// OwnCall — свой звонок VK того, кто вошёл (pkg/proxy/vk_own_call.go), как его
+// хранит трей: в settings.json под DPAPI, потому что ссылка пускает в звонок
+// кого угодно (winbridge/vkowncall.go).
+type OwnCall struct {
+	// Link — ссылка, как её вернул calls.start.
+	Link string `json:"link"`
+	// User — чей звонок (vkUserKey из pkg/proxy): вход снова в тот же аккаунт
+	// его оставляет.
+	User string `json:"user,omitempty"`
+	// SignIn — вход (SignInTag), при котором звонок последний раз сверен с VK:
+	// подключение под ним берёт звонок, не спрашивая VK.
+	SignIn string `json:"sign_in,omitempty"`
+}
+
+// CheckedUnder сообщает, что звонок сверен при входе с этим Cookie-заголовком.
+func (c OwnCall) CheckedUnder(cookieHeader string) bool {
+	return c.Link != "" && cookieHeader != "" && c.SignIn == SignInTag(cookieHeader)
 }
