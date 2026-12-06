@@ -12,57 +12,81 @@ import (
 	"github.com/wgkeybot/windows/pkg/proxy"
 )
 
-// Доступ к звонкам VK: свой аккаунт VK или наш сервер (порт Android
-// CredentialSource, ec43ebfb). С 2026-12-02 VK не пускает в звонки анонимно, и
-// креды TURN берутся от имени аккаунта VK: своего, в который пользователь
-// вошёл в трее (vkaccount.go), или одного из наших — их выдаёт наш сервер
-// (pkg/proxy/server_creds.go, GET /api/v1/turn-creds бота) по сессии
-// приложения. Выбор — в настройках (AppSettings.VKAccess), меняется в меню
-// трея «Доступ к звонкам VK» и действует со следующего подключения. Пока
-// выбора нет, подключение идёт как со своим аккаунтом — как до выбора.
+// Доступ к звонкам VK (порт Android CredentialSource, ec43ebfb и 11bfdca7). С
+// 2026-12-02 VK не пускает в звонки анонимно. По умолчанию с 2026-12-06 креды
+// TURN берутся гостем VK Teams, без аккаунта (pkg/proxy/vk_teams.go), а когда
+// Teams их не дал — у нашего сервера. Два других способа — выбор
+// пользователя, и каждый работает сам по себе: только свой аккаунт VK, в
+// который он вошёл в трее (vkaccount.go), или только наш сервер — он выдаёт
+// креды со своих аккаунтов (pkg/proxy/server_creds.go, GET /api/v1/turn-creds
+// бота) по сессии приложения. Выбор — в настройках (AppSettings.VKAccess),
+// меняется в меню трея «Доступ к звонкам VK» и действует со следующего
+// подключения. Вопроса при запуске больше нет.
 //
 // Креды нашего сервера переживают перезапуск приложения: сервер выдаёт
 // устройству немного кредов в сутки, и каждый перезапуск тратил бы один. Они
 // лежат в папке приложения под DPAPI (serverCredsStore), под ключом сессии
 // приложения — креды другой сессии не читаются (pkg/proxy
-// server_creds_store.go). Креды аккаунта VK — только в памяти (решение
-// 2026-10-24).
+// server_creds_store.go). Там же креды гостей VK Teams, под ключом своего
+// режима: перезапуск не регистрирует нового гостя. Креды аккаунта VK — только
+// в памяти (решение 2026-10-24).
 
 // VKAccess — откуда креды звонков VK.
 type VKAccess string
 
 const (
-	// VKAccessUnset — выбор ещё не сделан: подключение идёт как со своим
-	// аккаунтом VK, а трей при запуске спрашивает (диалог «Доступ к звонкам VK»).
+	// VKAccessUnset — в меню ничего не выбрано: гостем VK Teams, как
+	// VKAccessTeams.
 	VKAccessUnset VKAccess = ""
-	// VKAccessAccount — свой аккаунт VK (рекомендуется).
+	// VKAccessTeams — гостем VK Teams, без аккаунта; наш сервер — запасной
+	// (рекомендуется).
+	VKAccessTeams VKAccess = "teams"
+	// VKAccessAccount — только свой аккаунт VK.
 	VKAccessAccount VKAccess = "account"
-	// VKAccessServer — через наш сервер: аккаунт VK не нужен.
+	// VKAccessServer — только через наш сервер: аккаунт VK не нужен.
 	VKAccessServer VKAccess = "server"
 )
 
 func (a VKAccess) valid() bool {
-	return a == VKAccessUnset || a == VKAccessAccount || a == VKAccessServer
+	return a == VKAccessUnset || a == VKAccessTeams || a == VKAccessAccount || a == VKAccessServer
 }
 
-// CredsFromServer сообщает, что креды звонков VK выдаёт наш сервер. Без выбора
-// — нет: свой аккаунт, как до выбора.
-func (s AppSettings) CredsFromServer() bool { return s.VKAccess == VKAccessServer }
+// EffectiveVKAccess — способ, с которым пойдёт подключение: выбор, а без него —
+// гостем VK Teams.
+func (s AppSettings) EffectiveVKAccess() VKAccess {
+	if s.VKAccess == VKAccessUnset {
+		return VKAccessTeams
+	}
+	return s.VKAccess
+}
 
-// applyServerCreds кладёт в копию конфига c источник кредов «наш сервер» с
+// CredsFromServer сообщает, что креды звонков VK выдаёт только наш сервер.
+func (s AppSettings) CredsFromServer() bool { return s.EffectiveVKAccess() == VKAccessServer }
+
+// CredsAsVKAccount сообщает, что креды звонков VK берутся только от имени
+// своего аккаунта VK: только тогда нужен вход в VK.
+func (s AppSettings) CredsAsVKAccount() bool { return s.EffectiveVKAccess() == VKAccessAccount }
+
+// applyAppSessionCreds кладёт в копию конфига c источник кредов mode — гостем
+// VK Teams (proxy.CredsModeTeams) или наш сервер (proxy.CredsModeServer) — с
 // сессией приложения и путями к API (apiRoute: адрес API, зеркало,
 // DNS-туннель; с поднятым нашим туннелем — через него и мимо него, без
-// DNS-туннеля). Сессии VK в конфиге нет: от имени аккаунта VK такой старт
-// никуда не ходит, и свой звонок VK ему не нужен.
-func applyServerCreds(c TunnelConfig, s AppSettings) *TunnelConfig {
+// DNS-туннеля): в режиме Teams наш сервер — запасной. Сессии VK в конфиге нет:
+// от имени аккаунта VK такой старт никуда не ходит, и свой звонок VK ему не
+// нужен.
+func applyAppSessionCreds(c TunnelConfig, s AppSettings, mode string) *TunnelConfig {
 	c.TURN.VKAccount, c.TURN.VKAccountUA = "", ""
 	c.TURN.CredsSource = proxy.CredsSource{
-		Server:     true,
+		Mode:       mode,
 		Token:      s.AccessToken,
 		AppVersion: strings.SplitN(AppVersion, "-", 2)[0],
 		API:        apiRoute(),
 	}
-	log.Printf("[VK Access] connecting with credentials from our server, not a VK account")
+	if mode == proxy.CredsModeTeams {
+		log.Printf("[VK Access] connecting as a VK Teams guest, our server the reserve; no VK account")
+	} else {
+		log.Printf("[VK Access] connecting with credentials from our server, not a VK account")
+	}
 	return &c
 }
 

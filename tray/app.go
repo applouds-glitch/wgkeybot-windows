@@ -100,6 +100,9 @@ type App struct {
 	// каждые 5 секунд опроса статуса.
 	refreshing      atomic.Bool
 	nextAutoRefresh atomic.Int64
+	// silentServerRefreshAt — когда (UnixNano) последний раз запрашивали конфиг
+	// после молчавшего сервера (silent_server.go); 0 — ни разу.
+	silentServerRefreshAt atomic.Int64
 	// newVersionTried — эта версия уже пробовала получить конфиг в этом
 	// процессе (autorefresh.NewVersion): одна попытка за запуск — запрос без
 	// ответа идёт до минуты. newVersionRetry — та попытка не удалась мимо
@@ -110,12 +113,9 @@ type App struct {
 	checkingUpdate atomic.Bool
 	// vkSigningIn — открыто окно входа в VK (vkaccount.go): второе не открывается.
 	vkSigningIn atomic.Bool
-	// vkAccessAsked — выбор доступа к звонкам VK уже спрашивали в этом
-	// процессе (vkaccess.go): «Решить позже» — до следующего запуска.
-	vkAccessAsked atomic.Bool
-
-	// mVKAccessAccount и mVKAccessServer — подменю «Доступ к звонкам VK»
-	// (vkaccess.go).
+	// mVKAccessTeams, mVKAccessAccount и mVKAccessServer — подменю «Доступ к
+	// звонкам VK» (vkaccess.go).
+	mVKAccessTeams   *systray.MenuItem
 	mVKAccessAccount *systray.MenuItem
 	mVKAccessServer  *systray.MenuItem
 
@@ -189,6 +189,7 @@ func (a *App) OnReady() {
 	a.mImport = systray.AddMenuItem("Импорт токена...", "Получить конфиг по токену")
 	a.mUpdate = systray.AddMenuItem("Обновить конфиг", "Перезагрузить конфиг по сохранённому токену")
 	mVKAccess := systray.AddMenuItem(vkAccessTitle, "Откуда приложение получает доступ к звонкам VK")
+	a.mVKAccessTeams = mVKAccess.AddSubMenuItemCheckbox(vkAccessMenuTeams, vkAccessMenuTeamsTT, false)
 	a.mVKAccessAccount = mVKAccess.AddSubMenuItemCheckbox(vkAccessMenuAccount, vkAccessMenuAccountTT, false)
 	a.mVKAccessServer = mVKAccess.AddSubMenuItemCheckbox(vkAccessMenuServer, vkAccessMenuServerTT, false)
 	a.mVKAccount = systray.AddMenuItem(vkMenuSignIn, vkMenuSignInHint)
@@ -231,7 +232,7 @@ func (a *App) OnReady() {
 	go a.runDashboard()
 	go a.eventLoop()
 
-	// Автоподключение — и выбор доступа к звонкам VK, пока его нет (vkaccess.go).
+	// Автоподключение (vkaccess.go).
 	go a.launch()
 	go a.refreshForNewVersion()
 }
@@ -280,6 +281,8 @@ func (a *App) eventLoop() {
 			go a.doUpdate()
 		case <-a.mVKAccount.ClickedCh:
 			go a.doVKAccount()
+		case <-a.mVKAccessTeams.ClickedCh:
+			go a.doSetVKAccess(winbridge.VKAccessTeams)
 		case <-a.mVKAccessAccount.ClickedCh:
 			go a.doSetVKAccess(winbridge.VKAccessAccount)
 		case <-a.mVKAccessServer.ClickedCh:
@@ -565,6 +568,11 @@ func (a *App) connect(automatic bool) {
 		a.setDisconnected()
 		a.noteVKRefusal(err, cfg.TURN.VKAccount)
 		a.noteConnectFailure(mgr, cfg, err)
+		// Сервер молчал за отвечавшими релеями: сперва новый конфиг от бота
+		// (silent_server.go), а провал — если его нет.
+		if winbridge.IsServerSilent(err) && a.refreshAfterSilentServer(err, automatic) {
+			return
+		}
 		// Вход в VK предлагается и автоподключению при запуске: без него оно
 		// не поднимется никогда, а пользователь не узнал бы почему. Как и свой
 		// аккаунт VK, когда не дал доступа наш сервер.
@@ -918,11 +926,6 @@ func (a *App) doImport() {
 		return
 	}
 	go Notify("Импорт", "Настройки подключения получены", niifInfo)
-	// Конфиг есть — теперь есть к чему подключаться: выбор доступа к звонкам
-	// VK, если его ещё нет (Android ждёт загруженного конфига так же).
-	if a.shouldAskVKAccess() {
-		go a.askVKAccess(false)
-	}
 }
 
 // doUpdate — пункт меню «Обновить конфиг».

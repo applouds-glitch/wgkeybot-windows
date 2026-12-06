@@ -32,6 +32,9 @@ type TurnCredentials struct {
 	ValidUntil time.Time
 	FetchedAt  time.Time
 	Link       string
+	// Origin is where it came from (cred_origin.go): a VK Teams guest, our
+	// server, or VK ("").
+	Origin string
 }
 
 // StreamCredentialsCache holds credentials for a group of streams sharing one cache slot.
@@ -554,9 +557,11 @@ func getCredsCached(ctx context.Context, link string, streamID int, fn fetchFunc
 		ValidUntil:  valid,
 		FetchedAt:   time.Now(),
 		Link:        link,
+		Origin:      credOriginOf(user),
 	}
 	// Written with the slot's lock held: once per fetch, with the group's other
-	// workers waiting on that fetch anyway — and only our server's
+	// workers waiting on that fetch anyway — and only in a start whose
+	// credentials may come from our server, its own or VK Teams guests' with it
 	// (server_creds_store.go).
 	noteSlotCreds(cacheID, cache, cache.creds)
 	saveServerCreds(time.Now())

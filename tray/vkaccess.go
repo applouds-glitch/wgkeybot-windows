@@ -7,86 +7,35 @@ import (
 	"runtime"
 	"unicode/utf8"
 
+	"github.com/getlantern/systray"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
-// Доступ к звонкам VK (порт Android ec43ebfb: CredentialSource,
-// VkAccessWizardFragment, «Доступ к звонкам VK» в настройках): свой аккаунт VK
-// — рекомендуется — или наш сервер, который выдаёт креды со своих аккаунтов
-// (winbridge/server_creds.go). Выбор — в подменю трея и один раз при запуске,
-// пока его нет; действует со следующего подключения. Тексты — Android
-// values-ru, «Настройки» — меню трея.
+// Доступ к звонкам VK (порт Android ec43ebfb и 11bfdca7: CredentialSource,
+// «Доступ к звонкам VK» в настройках): по умолчанию гостем VK Teams, без
+// аккаунта, а когда Teams не дал кредов — через наш сервер
+// (pkg/proxy/vk_teams.go); или, по выбору пользователя, только свой аккаунт VK
+// или только наш сервер (winbridge/server_creds.go). Выбор — только в подменю
+// трея: вопроса при запуске с 2026-12-06 нет. Действует со следующего
+// подключения. Тексты — Android values-ru, «Настройки» — меню трея.
 
 const (
-	vkAccessTitle         = "Доступ к звонкам VK"
-	vkAccessBody          = "Приложение передаёт трафик через серверы звонков VK — так его труднее заблокировать. VK закрыл к ним анонимный доступ, поэтому приложению нужен аккаунт VK: ваш собственный или один из наших, через наш сервер."
+	vkAccessTitle = "Доступ к звонкам VK"
+	// vkAccessAccountTitle — кнопка там, где отказ нашего сервера предлагает
+	// свой аккаунт.
 	vkAccessAccountTitle  = "Свой аккаунт VK"
-	vkAccessRecommended   = "Рекомендуется"
-	vkAccessAccountDesc   = "Доступ получает само устройство, от имени вашего аккаунта. Не зависит от нашего сервера и работает, даже когда он недоступен."
-	vkAccessAccountRisks  = "Риски: VK может заморозить или заблокировать аккаунт за необычную активность. Не используйте основной аккаунт — заведите отдельный. Пароль вводится только на странице VK, приложение хранит лишь сессию, в зашифрованном виде на этом устройстве."
-	vkAccessServerTitle   = "Через наш сервер"
-	vkAccessServerDesc    = "Аккаунт VK не нужен: доступ выдаёт наш сервер со своих аккаунтов. Может не работать, когда наш сервер недоступен (например, при белых списках у оператора) или перегружен."
-	vkAccessFooter        = "Решение можно изменить в любой момент: меню WgKeyBot → «Доступ к звонкам VK»."
-	vkAccessLater         = "Решить позже"
+	vkAccessTeamsChosen   = "Доступ к звонкам VK — гостем VK Teams, без аккаунта"
 	vkAccessServerChosen  = "Доступ к звонкам VK будет выдавать наш сервер"
-	vkAccessMenuAccount   = "Свой аккаунт VK (рекомендуется)"
+	vkAccessMenuTeams     = "Гостем VK Teams (рекомендуется)"
+	vkAccessMenuTeamsTT   = "Аккаунт не нужен. Если так не выйдет — доступ через наш сервер."
+	vkAccessMenuAccount   = "Только свой аккаунт VK"
 	vkAccessMenuAccountTT = "Доступ получает само устройство. Не используйте основной аккаунт: VK может его заморозить."
-	vkAccessMenuServer    = "Через наш сервер"
+	vkAccessMenuServer    = "Только через наш сервер"
 	vkAccessMenuServerTT  = "Аккаунт VK не нужен. Может не работать, когда наш сервер недоступен."
 	// vkAccessUseServer — кнопка там, где трей просит войти в VK: второй путь
 	// к звонкам, без аккаунта.
 	vkAccessUseServer = "Без аккаунта VK — через наш сервер"
 )
-
-// Кнопки диалога выбора: Enter — свой аккаунт, Esc — решить позже
-// (IsDialogMessage шлёт IDOK и IDCANCEL).
-const (
-	vkAccessIDAccount = 1 // IDOK
-	vkAccessIDLater   = 2 // IDCANCEL
-	vkAccessIDServer  = 3
-)
-
-// vkAccessDialog спрашивает, откуда брать доступ к звонкам VK: VKAccessAccount,
-// VKAccessServer или VKAccessUnset — «Решить позже» или окно закрыли.
-func vkAccessDialog() (winbridge.VKAccess, error) { return runVKAccessDialog(nil) }
-
-// runVKAccessDialog — vkAccessDialog; shown, если задан, получает окно перед
-// показом (тесты нажимают в нём кнопки).
-func runVKAccessDialog(shown func(w *nativeWindow)) (winbridge.VKAccess, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	w, err := newNativeWindow(vkAccessTitle, 600, 492, 0)
-	if err != nil {
-		return winbridge.VKAccessUnset, err
-	}
-	defer w.dispose()
-	w.label(vkAccessBody, 20, 16, 560, 64, 0)
-	w.add("BUTTON", vkAccessAccountTitle+" — "+vkAccessRecommended, 1|wsTabstop|wsGroup, vkAccessIDAccount, 20, 92, 560, 36, 2)
-	w.label(vkAccessAccountDesc, 20, 136, 560, 40, 0)
-	w.label(vkAccessAccountRisks, 20, 180, 560, 82, 0)
-	w.add("BUTTON", vkAccessServerTitle, wsTabstop, vkAccessIDServer, 20, 274, 560, 36, 2)
-	w.label(vkAccessServerDesc, 20, 318, 560, 62, 0)
-	w.label(vkAccessFooter, 20, 392, 560, 40, 0)
-	w.add("BUTTON", vkAccessLater, wsTabstop, vkAccessIDLater, 420, 440, 160, 32, 0)
-	choice := winbridge.VKAccessUnset
-	w.command = func(id int) {
-		switch id {
-		case vkAccessIDAccount:
-			choice = winbridge.VKAccessAccount
-		case vkAccessIDServer:
-			choice = winbridge.VKAccessServer
-		case vkAccessIDLater:
-		default:
-			return
-		}
-		pDestroyWindow.Call(w.hwnd)
-	}
-	if shown != nil {
-		shown(w)
-	}
-	err = w.run()
-	return choice, err
-}
 
 // askChoice показывает message с кнопками choices, по одной на строку, и
 // говорит, какую нажали: её номер, или -1, если окно закрыли. Последняя кнопка
@@ -166,23 +115,28 @@ func choiceTextHeight(message string, width int) int {
 	return lines*20 + 8
 }
 
-// refreshVKAccessChecks отмечает в подменю выбор, с которым пойдёт следующее
-// подключение (без выбора — свой аккаунт), и прячет вход в VK, который с
-// нашим сервером не нужен; выход остаётся, пока вход есть.
+// refreshVKAccessChecks отмечает в подменю способ, с которым пойдёт следующее
+// подключение (без выбора — гостем VK Teams), и прячет вход в VK, который
+// нужен только своему аккаунту; выход остаётся, пока вход есть.
 func (a *App) refreshVKAccessChecks() {
-	if a.mVKAccessAccount == nil {
+	if a.mVKAccessTeams == nil {
 		return
 	}
 	s := a.settingsSnapshot()
-	if s.CredsFromServer() {
-		a.mVKAccessServer.Check()
-		a.mVKAccessAccount.Uncheck()
-	} else {
-		a.mVKAccessAccount.Check()
-		a.mVKAccessServer.Uncheck()
+	access := s.EffectiveVKAccess()
+	for item, mine := range map[*systray.MenuItem]winbridge.VKAccess{
+		a.mVKAccessTeams:   winbridge.VKAccessTeams,
+		a.mVKAccessAccount: winbridge.VKAccessAccount,
+		a.mVKAccessServer:  winbridge.VKAccessServer,
+	} {
+		if access == mine {
+			item.Check()
+		} else {
+			item.Uncheck()
+		}
 	}
 	if a.mVKAccount != nil {
-		if s.CredsFromServer() && !s.VKSignedIn() {
+		if !s.CredsAsVKAccount() && !s.VKSignedIn() {
 			a.mVKAccount.Hide()
 		} else {
 			a.mVKAccount.Show()
@@ -220,6 +174,10 @@ func nextConnectNote(live bool) string {
 func (a *App) doSetVKAccess(choice winbridge.VKAccess) {
 	changed, live := a.setVKAccess(choice)
 	switch {
+	case choice == winbridge.VKAccessTeams:
+		if changed {
+			go Notify(vkAccessTitle, vkAccessTeamsChosen+nextConnectNote(live), niifInfo)
+		}
 	case choice == winbridge.VKAccessServer:
 		if changed {
 			go Notify(vkAccessTitle, vkAccessServerChosen+nextConnectNote(live), niifInfo)
@@ -231,59 +189,12 @@ func (a *App) doSetVKAccess(choice winbridge.VKAccess) {
 	}
 }
 
-// shouldAskVKAccess: выбора нет, конфиг есть (без него подключаться не к чему,
-// как Android ждёт загруженного конфига), и в этом процессе ещё не спрашивали.
-func (a *App) shouldAskVKAccess() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.settings.VKAccess == winbridge.VKAccessUnset && a.savedConfig != nil && !a.vkAccessAsked.Load()
-}
-
-// launch — то, что трей делает при запуске после меню: выбор доступа к
-// звонкам VK, пока его нет, и автоподключение. Без входа в VK подключение
-// ждёт выбора: свой аккаунт без входа только попросил бы войти. С входом оно
-// идёт сразу, а выбор подействует со следующего.
+// launch — то, что трей делает при запуске после меню: автоподключение.
+// Выбора доступа к звонкам VK оно не ждёт: без него подключение идёт гостем
+// VK Teams.
 func (a *App) launch() {
-	s := a.settingsSnapshot()
-	if a.shouldAskVKAccess() && !s.VKSignedIn() {
-		a.askVKAccess(s.AutoConnect)
-		return
-	}
-	if s.AutoConnect {
+	if a.settingsSnapshot().AutoConnect {
 		go a.doAutoConnect()
-	}
-	if a.shouldAskVKAccess() {
-		a.askVKAccess(false)
-	}
-}
-
-// askVKAccess показывает выбор доступа к звонкам VK один раз за процесс и
-// применяет его; «Решить позже» ничего не сохраняет — следующий запуск спросит
-// снова. connect — подключиться после выбора (автоподключение при запуске).
-func (a *App) askVKAccess(connect bool) {
-	if !a.vkAccessAsked.CompareAndSwap(false, true) {
-		return
-	}
-	choice, err := vkAccessDialog()
-	if err != nil {
-		log.Printf("[Tray] VK access dialog: %v", err)
-	}
-	switch choice {
-	case winbridge.VKAccessAccount:
-		a.setVKAccess(choice)
-		if !a.settingsSnapshot().VKSignedIn() {
-			// Вход, затем подключение, если оно ждало выбора.
-			a.signInToVK(connect)
-			return
-		}
-	case winbridge.VKAccessServer:
-		_, live := a.setVKAccess(choice)
-		go Notify(vkAccessTitle, vkAccessServerChosen+nextConnectNote(live), niifInfo)
-	default:
-		log.Printf("[Tray] VK access: decided later")
-	}
-	if connect {
-		a.doAutoConnect()
 	}
 }
 

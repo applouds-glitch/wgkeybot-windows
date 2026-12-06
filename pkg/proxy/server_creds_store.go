@@ -29,10 +29,14 @@ import (
 // slot changes and read at every proxy start, as Android's turn_creds.json
 // keeps them (turn_creds_store.go, ec43ebfb's valid_ms).
 //
-// ONLY THE SERVER'S. VK-account credentials stay in memory, as decided for
-// Windows on 2026-10-24 (dropCredsOfAnotherSignIn): the tray lives for weeks,
-// and a trip to VK costs no allowance. Nothing is written while a start takes
-// its credentials from VK.
+// ONLY THE SERVER'S — and, since VK Teams went first (vk_teams.go, Android
+// 11bfdca7), the guests' that come before them in that mode: a guest's
+// credential is good for 8 hours, and a restart that dropped it would register
+// another guest. VK-account credentials stay in memory, as decided for Windows
+// on 2026-10-24 (dropCredsOfAnotherSignIn): the tray lives for weeks, and a
+// trip to VK costs no allowance. Nothing is written while a start takes its
+// credentials from VK. Each entry says whose it is (Origin, cred_origin.go):
+// our server's keeps its own relays, a guest's gets the config's extras.
 //
 // WHAT. One entry per slot (credential group): user, password, the relays,
 // when it was fetched, when the slot expires (is due for a successor) and the
@@ -119,6 +123,10 @@ type serverCredsFileSlot struct {
 	ExpiresMs int64    `json:"expires_ms"`
 	// ValidMs is TurnCredentials.ValidUntil, the end our server stated.
 	ValidMs int64 `json:"valid_ms,omitempty"`
+	// Origin is TurnCredentials.Origin (cred_origin.go): "teams" or "server".
+	// A file written before it existed holds our server's credentials only
+	// (decodeServerCreds).
+	Origin string `json:"origin,omitempty"`
 }
 
 // serverCredsMirror is the persisted view of the credential slots: what each
@@ -129,8 +137,9 @@ type serverCredsFileSlot struct {
 // takes a slot's lock — getCredsCached holds its own across the write.
 type serverCredsMirror struct {
 	mu sync.Mutex
-	// account is serverCredsKey of the running start's session; "" while the
-	// start takes VK's credentials, which are not kept.
+	// account is the running start's key — serverCredsKey of its session,
+	// behind teamsCredsKeyPrefix in the VK Teams mode; "" while the start takes
+	// VK's credentials, which are not kept.
 	account string
 	slots   map[int]TurnCredentials
 }
@@ -141,8 +150,9 @@ var serverCredsOnDisk = serverCredsMirror{slots: map[int]TurnCredentials{}}
 // it, so the last write is also the newest.
 var serverCredsSaving sync.Mutex
 
-// beginServerCredsStore names the running start's session: account is
-// serverCredsKey, or "" for a start on VK's credentials.
+// beginServerCredsStore names the running start's session: account is its key
+// (serverCredsKey, teamsCredsKeyPrefix before it in the VK Teams mode), or ""
+// for a start on VK's credentials.
 func beginServerCredsStore(account string) {
 	serverCredsOnDisk.mu.Lock()
 	serverCredsOnDisk.account = account
@@ -238,10 +248,11 @@ func serverCredsUsersOnDisk() []string {
 }
 
 // loadServerCreds takes in the credentials an earlier process left, at a proxy
-// start on our server's credentials, into the slots of links — group i's link
-// is links[i] — that cannot serve their link themselves. account is the
-// start's session (serverCredsKey); extraRelays the relays the config adds to
-// every link's own (none with our server's credentials: startExtraRelays).
+// start on our server's credentials or VK Teams', into the slots of links —
+// group i's link is links[i] — that cannot serve their link themselves.
+// account is the start's key (beginServerCredsStore); extraRelays the relays
+// the config adds to every link's own, which a guest's credential gets and our
+// server's never does (startExtraRelays, runWorker).
 func loadServerCreds(links []string, account string, extraRelays []string, now time.Time) {
 	store := serverCredsStoreOf()
 	if store == nil || account == "" {
@@ -270,6 +281,7 @@ func loadServerCreds(links []string, account string, extraRelays []string, now t
 		cache.mutex.Lock()
 		adopt := adoptStoredCreds(cache.creds, entry, link, now)
 		if adopt {
+			noteCredOrigin(entry.Username, entry.Origin)
 			cache.creds = entry
 			cache.creds.Link = link
 			noteSlotCreds(slot, cache, cache.creds)
@@ -285,11 +297,24 @@ func loadServerCreds(links []string, account string, extraRelays []string, now t
 			}
 			continue
 		}
-		relays := withExtraRelays(entry.ServerAddrs, WorkerGroupConfig{ExtraRelays: extraRelays})
+		relays := entry.ServerAddrs
+		if entry.Origin != credOriginServer {
+			relays = withExtraRelays(relays, WorkerGroupConfig{ExtraRelays: extraRelays})
+		}
 		noteCredsFromEarlierProcess(entry.Username, relays, now)
-		turnLog("[Auth] Group %d: our server's creds %s loaded from disk, %v left, good for %v, %d relay(s) crowded for %v",
-			slot, credsTag(entry.Username), entry.ExpiresAt.Sub(now).Round(time.Second),
-			entry.ValidUntil.Sub(now).Round(time.Second), len(relays), orphanedAllocationLifetime)
+		whose := "our server's"
+		if entry.Origin == credOriginTeams {
+			whose = "a VK Teams guest's"
+		}
+		// A guest's credential states no end of its own: the stamp in its
+		// username is all there is, as with VK's.
+		goodFor := ""
+		if !entry.ValidUntil.IsZero() {
+			goodFor = fmt.Sprintf(", good for %v", entry.ValidUntil.Sub(now).Round(time.Second))
+		}
+		turnLog("[Auth] Group %d: %s creds %s loaded from disk, %v left%s, %d relay(s) crowded for %v",
+			slot, whose, credsTag(entry.Username), entry.ExpiresAt.Sub(now).Round(time.Second),
+			goodFor, len(relays), orphanedAllocationLifetime)
 	}
 }
 
@@ -349,6 +374,9 @@ func decodeServerCreds(raw []byte, account string, now time.Time) (map[int]TurnC
 		c, ok := storedSlotCreds(e, now)
 		if !ok {
 			continue
+		}
+		if c.Origin == credOriginVK {
+			c.Origin = credOriginServer // a file from before "origin": our server's only
 		}
 		if _, dup := slots[e.Slot]; dup {
 			continue
@@ -410,6 +438,7 @@ func storedSlotCreds(e serverCredsFileSlot, now time.Time) (TurnCredentials, boo
 		ValidUntil:  valid,
 		FetchedAt:   fetched,
 		Link:        e.Link,
+		Origin:      e.Origin,
 	}, true
 }
 
@@ -438,6 +467,7 @@ func encodeServerCreds(account string, slots map[int]TurnCredentials, now time.T
 			FetchedMs: c.FetchedAt.UnixMilli(),
 			ExpiresMs: c.ExpiresAt.UnixMilli(),
 			ValidMs:   validMs(c.ValidUntil),
+			Origin:    c.Origin,
 		})
 	}
 	if len(f.Slots) == 0 {

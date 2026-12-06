@@ -18,6 +18,7 @@ import (
 	"github.com/wgkeybot/windows/pkg/expert"
 	"github.com/wgkeybot/windows/pkg/proxy"
 	"github.com/wgkeybot/windows/pkg/watchdog"
+	"github.com/wgkeybot/windows/pkg/wintundll"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -193,6 +194,29 @@ func relaysCarryNothing(overTCP bool) error {
 	return errRelaysCarryNothingUDP
 }
 
+// serverSilentError — релеи ответили, а сервер за ними молчит через все
+// (proxy.ReadyStatusServerSilent, Android f0cda74b: так с 2026-12-04 выглядели
+// berlin и berlin2 из российских сетей). Это errRelaysCarryNothing* того же
+// транспорта, только узнанный точнее: текст, подсказка TCP и предложение
+// резервного режима — как у неё (по UDP так же выглядит и сеть, где помогает
+// TCP), а трей сперва запрашивает конфиг вне расписания — бот мог перевести
+// пользователя на другой сервер (IsServerSilent).
+type serverSilentError struct{ relays error }
+
+func (e serverSilentError) Error() string { return e.relays.Error() }
+func (e serverSilentError) Unwrap() error { return e.relays }
+
+func serverSilent(overTCP bool) error {
+	return serverSilentError{relays: relaysCarryNothing(overTCP)}
+}
+
+// IsServerSilent сообщает, что подключение не прошло потому, что сервер молчал
+// за отвечавшими релеями.
+func IsServerSilent(err error) bool {
+	var silent serverSilentError
+	return errors.As(err, &silent)
+}
+
 // errCallRequiresAuth — VK не пускает в звонок без входа в аккаунт VK
 // (vkaccount.go; с 2026-12-02 анонимно — ни в один звонок): лечит вход в VK.
 // errCallUnavailable — звонок мёртв или ссылка неверна: лечит только новый
@@ -330,10 +354,10 @@ func (m *Manager) Connect(ctx context.Context) error {
 	//     ссылка пускает в звонок кого угодно.
 	ownCalls := m.ownCalls
 	m.onOwnCall.Store(false)
-	// С кредами нашего сервера (server_creds.go) звонок — из конфига: от
-	// имени аккаунта VK такой старт никуда не ходит. Резервный режим в VK не
-	// ходит вовсе (reserve.go): ни своего звонка, ни входа.
-	if ownCalls != nil && proxyCfg.VKAccount != "" && !proxyCfg.CredsSource.Server && !proxyCfg.DNSMode {
+	// Гостем VK Teams и с кредами нашего сервера (server_creds.go) звонок — из
+	// конфига: от имени аккаунта VK такой старт никуда не ходит. Резервный
+	// режим в VK не ходит вовсе (reserve.go): ни своего звонка, ни входа.
+	if ownCalls != nil && proxyCfg.VKAccount != "" && proxyCfg.CredsSource.AsVKAccount() && !proxyCfg.DNSMode {
 		// Резолверы этой сети — до похода в VK: прокси узнает их только в
 		// StartBootstrap, а за белым списком одни они и отвечают.
 		if len(sysDNS) > 0 {
@@ -449,6 +473,8 @@ func (m *Manager) Connect(ctx context.Context) error {
 			return errVKUnreachable
 		case proxy.ReadyStatusRelaysCarryNothing:
 			return relaysCarryNothing(t.RelaysOverTCP())
+		case proxy.ReadyStatusServerSilent:
+			return serverSilent(t.RelaysOverTCP())
 		case proxy.ReadyStatusServerCredsUnauthorized:
 			return terminal(errServerCredsRefused)
 		case proxy.ReadyStatusServerCredsUnavailable:
@@ -493,7 +519,12 @@ func (m *Manager) Connect(ctx context.Context) error {
 		go srv.Serve()
 		log.Printf("[Manager] SOCKS5 proxy listening at %s", srv.Addr())
 	} else {
-		// 9. Создаём wintun-интерфейс и поднимаем WireGuard.
+		// 9. Создаём wintun-интерфейс и поднимаем WireGuard. wintun.dll грузится
+		//    только из папки exe: если его там нет (exe запущен прямо из zip или
+		//    скопирован один), кладём туда копию, которую несёт exe.
+		if err := wintundll.Ensure(); err != nil {
+			return err
+		}
 		log.Printf("[Manager] Attaching WireGuard interface %q...", wgCfg.InterfaceName)
 		if err := t.AttachWireGuard(wgCfg); err != nil {
 			return fmt.Errorf("attach WireGuard: %w", err)
@@ -660,6 +691,8 @@ func (m *Manager) awaitTransport(ctx context.Context, t *proxy.Tunnel) error {
 			return errVKUnreachable
 		case proxy.ReadyStatusRelaysCarryNothing:
 			return relaysCarryNothing(t.RelaysOverTCP())
+		case proxy.ReadyStatusServerSilent:
+			return serverSilent(t.RelaysOverTCP())
 		case proxy.ReadyStatusServerCredsUnauthorized:
 			return terminal(errServerCredsRefused)
 		case proxy.ReadyStatusServerCredsUnavailable:

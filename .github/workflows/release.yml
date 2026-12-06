@@ -70,6 +70,9 @@ jobs:
         run: |
           curl -sSL "https://www.wintun.net/builds/wintun-${WINTUN_VERSION}.zip" -o wintun.zip
           unzip -j wintun.zip "wintun/bin/${{ matrix.wintun_arch }}/wintun.dll"
+          # The exe carries it too and writes it next to itself when it is
+          # missing there (pkg/wintundll); the zip still ships it beside the exe.
+          cp wintun.dll pkg/wintundll/dll/wintun.dll
 
       - name: Build
         env:

@@ -79,10 +79,13 @@ type AppSettings struct {
 	// VKOwnCall — свой звонок VK того, кто вошёл (vkowncall.go):
 	// base64(DPAPI(JSON {link, user, sign_in})), пусто — звонка нет.
 	VKOwnCall string `json:"vk_own_call_dpapi,omitempty"`
-	// VKAccess — откуда креды звонков VK (server_creds.go): "account" — свой
-	// аккаунт VK, "server" — наш сервер; пусто — выбор ещё не сделан, и
-	// подключение идёт как со своим аккаунтом.
-	VKAccess VKAccess `json:"vk_access,omitempty"`
+	// VKAccess — откуда креды звонков VK (server_creds.go): "teams" — гостем
+	// VK Teams, "account" — только свой аккаунт VK, "server" — только наш
+	// сервер; пусто — в меню ничего не выбрано, и подключение идёт гостем VK
+	// Teams. Ключ новый с 2026-12-06 (Android 11bfdca7): выбор, сделанный до
+	// VK Teams, когда вопрос при запуске ничего другого не предлагал, не
+	// читается, и подключение идёт гостем.
+	VKAccess VKAccess `json:"vk_access_after_teams,omitempty"`
 }
 
 // normalize проставляет дефолты для отсутствующих/некорректных полей.

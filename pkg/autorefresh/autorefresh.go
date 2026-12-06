@@ -87,3 +87,47 @@ func Of(p Policy) Due {
 	}
 	return WhenConnected
 }
+
+// SilentServerGap is the least time between two fetches for a server that was
+// silent behind the relays (SilentServerDue): since the last fetch of any
+// kind, and since the last try of this one.
+const SilentServerGap = 10 * time.Minute
+
+// SilentServer is what SilentServerDue reads.
+type SilentServer struct {
+	// Enabled is the user's switch: off, the app fetches nothing on its own.
+	Enabled bool
+	// HasSession: there is an access token to fetch with.
+	HasSession bool
+	// SinceLastFetch is the time since the config was last fetched
+	// successfully, for any reason; negative when the clock was set back.
+	SinceLastFetch time.Duration
+	// Tried says this fetch was tried before in this process, SinceLastTry
+	// ago.
+	Tried        bool
+	SinceLastTry time.Duration
+}
+
+// SilentServerDue reports whether a connect whose server did not answer
+// behind relays that did (winbridge.IsServerSilent) fetches the config ahead
+// of its 12 hours. A port of Android's SilentServerRefresh (f0cda74b).
+//
+// From 2026-12-04 19:24 UTC Russian networks carried nothing to berlin and
+// berlin2: every connect of their users ended with VK's relays granting the
+// server permission and nothing coming back through them. No stream count,
+// transport or credential gets through to a server that nothing reaches; what
+// can is another server, and that comes from the bot, which may have moved
+// the user to one while the app still holds the old config for up to 12
+// hours. So such a connect asks the API for the config at once, off the
+// tunnel that is down (direct, then the mirror, then the DNS tunnel), and a
+// new one is connected with in place of the failed attempt (asked for by the
+// user on 2026-12-06).
+//
+// Not again within SilentServerGap of the last fetch, whatever asked for it,
+// or of the last try of this one: the bot does not move users every minute,
+// and a fetch that gets no answer takes up to a minute through the DNS tunnel.
+// A negative time (the clock moved back) does not hold the fetch back.
+func SilentServerDue(p SilentServer) bool {
+	within := func(d time.Duration) bool { return d >= 0 && d < SilentServerGap }
+	return p.Enabled && p.HasSession && !within(p.SinceLastFetch) && !(p.Tried && within(p.SinceLastTry))
+}

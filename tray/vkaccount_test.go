@@ -168,7 +168,7 @@ func TestExpertLinksStandBeforeTheOwnVKCall(t *testing.T) {
 // Android: вход снова в тот же аккаунт его оставит.
 func TestVKSignOutForgetsTheBrowserButNotTheCall(t *testing.T) {
 	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
-	var s winbridge.AppSettings
+	s := winbridge.AppSettings{VKAccess: winbridge.VKAccessAccount}
 	if err := s.SetVKAccount(testVKCookie, " "+ua+" "); err != nil {
 		t.Fatal(err)
 	}

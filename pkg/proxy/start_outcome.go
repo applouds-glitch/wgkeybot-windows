@@ -112,7 +112,7 @@ func (e *startEvidence) relaysCarriedNothing() bool {
 // startVKUnreachable.
 func vkUnreachableSoFar() bool {
 	e := currentStart.Load()
-	return e != nil && !e.fromServer && startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing()) == startVKUnreachable
+	return e != nil && !e.fromServer && startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing(), false) == startVKUnreachable
 }
 
 // serverCredsMissingSoFar reports whether the running start takes its
@@ -129,15 +129,19 @@ func (e *startEvidence) timeoutCode() int32 {
 	if e.fromServer && !e.creds.Load() {
 		return startServerCredsUnavailable
 	}
-	return startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing())
+	return startTimeoutCode(e.creds.Load(), e.vkHeard(), e.relaysCarriedNothing(), peerSilentNow())
 }
 
 // startTimeoutCode is the code for a start whose window closed without a
-// stream proving its data plane; carriedNothing is relaysCarriedNothing.
-func startTimeoutCode(credsObtained, vkHeard, carriedNothing bool) int32 {
+// stream proving its data plane; carriedNothing is relaysCarriedNothing,
+// peerSilent whether the server was found silent behind relays that answered
+// (peerSilentNow) at that moment — the more particular of the two, so it wins.
+func startTimeoutCode(credsObtained, vkHeard, carriedNothing, peerSilent bool) int32 {
 	switch {
 	case !credsObtained && !vkHeard:
 		return startVKUnreachable
+	case credsObtained && peerSilent:
+		return startPeerSilent
 	case credsObtained && carriedNothing:
 		return startRelaysCarryNothing
 	}
@@ -174,3 +178,18 @@ const startServerCredsUnavailable int32 = -10
 // text names another network or the user's own VK account, not "later".
 // Android 27766611's -10.
 const startServerUnreachable int32 = -11
+
+// startPeerSilent: the relays answered — took our Allocates and granted the
+// server permission — and the server behind them did not, through any of them
+// (peer_silence.go's verdict, still standing when the start's window closed).
+// What berlin and berlin2 gave every client from 2026-12-04 19:24 UTC: Russian
+// networks stopped carrying anything to those two addresses, and the start
+// ended as relays that carry nothing (-6). No stream count, transport or
+// credential reaches a server that nothing reaches, but the bot can move the
+// user to another one: the tray fetches the config ahead of its schedule on
+// this code (winbridge IsServerSilent). Over UDP it looks the same as the
+// network TCP to the relays is for, so the tray still says what -6 says when no
+// new config comes. Android f0cda74b calls it -11, the code this port gave
+// startServerUnreachable, and -12, -13 are the reserve mode's (dns_mode.go):
+// here it is -14, as on iOS.
+const startPeerSilent int32 = -14

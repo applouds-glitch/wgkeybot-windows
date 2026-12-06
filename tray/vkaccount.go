@@ -183,10 +183,11 @@ func (a *App) noteVKRefusal(err error, used string) {
 
 // offerVKSignIn объясняет отказ, который лечит вход в VK, и предлагает войти и
 // подключиться — или второй путь к звонкам, без аккаунта VK: наш сервер
-// (vkaccess.go), и подключиться на его кредах. С нашим сервером вход в VK не
-// нужен, и трей о нём не просит: такой отказ — просто ошибка.
+// (vkaccess.go), и подключиться на его кредах. Вход в VK нужен только своему
+// аккаунту; гостем VK Teams и с нашим сервером трей о нём не просит: такой
+// отказ — просто ошибка.
 func (a *App) offerVKSignIn(title string, err error) {
-	if a.settingsSnapshot().CredsFromServer() {
+	if !a.settingsSnapshot().CredsAsVKAccount() {
 		ShowError(title, err.Error())
 		return
 	}

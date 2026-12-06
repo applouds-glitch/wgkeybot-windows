@@ -26,7 +26,8 @@ import (
 // server minted from one of its own VK accounts (turn-mintd); this machine
 // never talks to VK for it. The user picks one or the other in the tray
 // («Доступ к звонкам VK»), which says which in every start's config
-// (Config.CredsSource).
+// (Config.CredsSource). Since 2026-12-06 our server is also the reserve of the
+// default, a VK Teams guest (vk_teams.go): asked when Teams gives nothing.
 //
 // One credential per fetch, never shared: VK lets a TURN username hold about
 // ten allocations (486 past them, turn-mintd's README), and one device's
@@ -49,7 +50,12 @@ import (
 // CredsSource says where a start's credentials come from: Config.CredsSource.
 // The zero value is VK — as the signed-in account (Config.VKAccount).
 type CredsSource struct {
-	// Server: credentials from our server.
+	// Mode is the credential mode: CredsModeTeams — a VK Teams guest first, our
+	// server its reserve (vk_teams.go, Android 11bfdca7) — or CredsModeServer,
+	// our server alone; anything else is VK. Empty reads Server, as the field
+	// was before there was a mode.
+	Mode string
+	// Server: credentials from our server alone (Mode empty).
 	Server bool
 	// Token is the app's session with our server (settings.json's
 	// access_token_dpapi, under DPAPI): the Bearer of the request. Never
@@ -62,10 +68,30 @@ type CredsSource struct {
 	API *APIClient
 }
 
-// credsSourceState is the source of the running start: the server, with the
-// app's session token, version and the way to the API, or VK (server false).
+// AsVKAccount reports whether c sends the start to VK as the signed-in account:
+// neither VK Teams nor our server.
+func (c CredsSource) AsVKAccount() bool {
+	mode := strings.TrimSpace(c.Mode)
+	return mode != CredsModeTeams && mode != CredsModeServer && !(mode == "" && c.Server)
+}
+
+// The credential modes (CredsSource.Mode). VK Teams is the default since
+// 2026-12-06 (vk_teams.go): a guest first, our server behind it, never the VK
+// account (the user's call). The other two are the user's own decision in the
+// tray and go alone.
+const (
+	CredsModeTeams  = "teams"  // VK Teams first, then our server
+	CredsModeServer = "server" // our server only
+
+	credsModeVK     = "vk" // the signed-in VK account (vk_account.go)
+	credsModeServer = CredsModeServer
+	credsModeTeams  = CredsModeTeams
+)
+
+// credsSourceState is the source of the running start (mode), with the app's
+// session token, version and the way to the API for our server.
 type credsSourceState struct {
-	server     bool
+	mode       string
 	token      string
 	appVersion string
 	api        *APIClient
@@ -73,32 +99,47 @@ type credsSourceState struct {
 
 var credsSource atomic.Pointer[credsSourceState]
 
-// applyCredsSource names the credential source of the next start, from its
+// applyCredsSource names the credential mode of the next start, from its
 // config. StartProxy calls it every start, as it sets the VK account, so a
 // change of source applies at the next connect.
 func applyCredsSource(c CredsSource) {
-	st := &credsSourceState{}
-	if c.Server {
-		st = &credsSourceState{
-			server:     true,
-			token:      strings.TrimSpace(c.Token),
-			appVersion: strings.TrimSpace(c.AppVersion),
-			api:        c.API,
-		}
+	mode := strings.TrimSpace(c.Mode)
+	if mode == "" && c.Server {
+		mode = credsModeServer
 	}
-	credsSource.Store(st)
+	if mode != credsModeServer && mode != credsModeTeams {
+		credsSource.Store(&credsSourceState{mode: credsModeVK})
+		return
+	}
+	credsSource.Store(&credsSourceState{
+		mode:       mode,
+		token:      strings.TrimSpace(c.Token),
+		appVersion: strings.TrimSpace(c.AppVersion),
+		api:        c.API,
+	})
 }
 
 // setCredsSource is applyCredsSource as Android's wgSetCredsSource takes it:
-// "server" with the app's access token and version, anything else for VK.
+// "teams" or "server" with the app's access token and version (our server is
+// the Teams mode's reserve), anything else for VK.
 func setCredsSource(source, token, appVersion string) {
-	applyCredsSource(CredsSource{Server: strings.TrimSpace(source) == "server", Token: token, AppVersion: appVersion})
+	applyCredsSource(CredsSource{Mode: strings.TrimSpace(source), Token: token, AppVersion: appVersion})
 }
 
-// serverCredsSource is the server source the app named, ok false for VK.
+// credsSourceMode is the mode the app named, VK without a word from it.
+func credsSourceMode() string {
+	if s := credsSource.Load(); s != nil {
+		return s.mode
+	}
+	return credsModeVK
+}
+
+// serverCredsSource is the app's session for our server when this start may
+// take credentials from it: the server chosen, or VK Teams, whose reserve it
+// is. ok false otherwise.
 func serverCredsSource() (credsSourceState, bool) {
 	s := credsSource.Load()
-	if s == nil || !s.server {
+	if s == nil || (s.mode != credsModeServer && s.mode != credsModeTeams) {
 		return credsSourceState{}, false
 	}
 	return *s, true
@@ -110,8 +151,16 @@ func serverCredsSource() (credsSourceState, bool) {
 // the token itself.
 func serverCredsKey(token string) string {
 	sum := sha256.Sum256([]byte("wgkeybot server creds\x00" + token))
-	return "server:" + hex.EncodeToString(sum[:8])
+	return serverCredsKeyPrefix + hex.EncodeToString(sum[:8])
 }
+
+// serverCredsKeyPrefix starts every serverCredsKey; teamsCredsKeyPrefix comes
+// before it in the VK Teams mode (StartProxy), so a change of mode drops what
+// the other fetched.
+const (
+	serverCredsKeyPrefix = "server:"
+	teamsCredsKeyPrefix  = "teams+"
+)
 
 // serverCredsPath is the credentials' path on either address of the API
 // (api_route.go).
@@ -184,6 +233,7 @@ func fetchServerCreds(ctx context.Context, _ string) (string, string, []string, 
 		turnLog("[Server Creds] %s: %v", answer.Way, err)
 		return "", "", nil, 0, err
 	}
+	noteCredOrigin(user, credOriginServer)
 	turnLog("[Server Creds] credential %s from our server (%s), %d relay(s), good for %ds", credsTag(user), answer.Way, len(addrs), life)
 	return user, pass, addrs, life, nil
 }

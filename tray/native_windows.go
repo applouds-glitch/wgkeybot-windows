@@ -138,6 +138,7 @@ func nativeWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		case 0x02e0: // WM_DPICHANGED
 			w.dpi = int(wparam & 0xffff)
 			w.updateFonts()
+			w.setSeasonIcon()
 			// LPARAM points to a RECT owned by User32 for this callback. Copy it
 			// through the native API instead of keeping an integer-derived Go pointer.
 			var r nativeRect
@@ -185,6 +186,7 @@ func newNativeWindow(title string, width, height int, owner uintptr) (*nativeWin
 	w := &nativeWindow{hwnd: hwnd, dpi: int(dpi)}
 	nativeWindows.Store(hwnd, w)
 	w.updateFonts()
+	w.setSeasonIcon()
 	r := nativeRect{Right: int32(w.scale(width)), Bottom: int32(w.scale(height))}
 	pAdjustWindowRect.Call(uintptr(unsafe.Pointer(&r)), style, 0, 0, dpi)
 	// Center on the monitor containing the newly created window.

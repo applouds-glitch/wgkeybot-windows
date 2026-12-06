@@ -81,3 +81,58 @@ func TestBefore12HoursItDoesNot(t *testing.T) {
 func TestARefreshDatedAheadOfTheClockIsNotDue(t *testing.T) {
 	check(t, "ahead", No, func(p *Policy) { p.SinceLast, p.Connected = -5*hour, true })
 }
+
+// The cases of Android's SilentServerRefreshTest (f0cda74b).
+
+func silent(change func(*SilentServer)) SilentServer {
+	p := SilentServer{Enabled: true, HasSession: true, SinceLastFetch: 3 * hour}
+	change(&p)
+	return p
+}
+
+func checkSilent(t *testing.T, name string, want bool, change func(*SilentServer)) {
+	t.Helper()
+	if got := SilentServerDue(silent(change)); got != want {
+		t.Errorf("%s: %v, want %v", name, got, want)
+	}
+}
+
+func TestSilentServerFetchesAConfigOlderThanTheGap(t *testing.T) {
+	checkSilent(t, "three hours old", true, func(*SilentServer) {})
+	checkSilent(t, "the gap old", true, func(p *SilentServer) { p.SinceLastFetch = SilentServerGap })
+}
+
+// Never fetched: LastRefresh is the zero time, and the age saturates.
+func TestSilentServerAConfigNeverFetchedCountsAsOld(t *testing.T) {
+	checkSilent(t, "never", true, func(p *SilentServer) { p.SinceLastFetch = time.Since(time.Time{}) })
+}
+
+// A fetch minutes ago — the schedule's, a manual one, a new version's —
+// already asked the bot.
+func TestSilentServerNotWithinTheGapOfTheLastFetch(t *testing.T) {
+	checkSilent(t, "just now", false, func(p *SilentServer) { p.SinceLastFetch = 0 })
+	checkSilent(t, "a moment short", false, func(p *SilentServer) { p.SinceLastFetch = SilentServerGap - time.Millisecond })
+}
+
+// A second connect a minute after the first: the bot has not moved anybody
+// since.
+func TestSilentServerNotWithinTheGapOfTheLastTry(t *testing.T) {
+	checkSilent(t, "tried now", false, func(p *SilentServer) { p.Tried, p.SinceLastTry = true, 0 })
+	checkSilent(t, "tried a moment short", false, func(p *SilentServer) { p.Tried, p.SinceLastTry = true, SilentServerGap-time.Millisecond })
+	checkSilent(t, "tried the gap ago", true, func(p *SilentServer) { p.Tried, p.SinceLastTry = true, SilentServerGap })
+	checkSilent(t, "never tried", true, func(p *SilentServer) { p.Tried, p.SinceLastTry = false, 0 })
+}
+
+func TestSilentServerAClockMovedBackDoesNotHoldIt(t *testing.T) {
+	checkSilent(t, "fetch ahead", true, func(p *SilentServer) { p.SinceLastFetch = -hour })
+	checkSilent(t, "try ahead", true, func(p *SilentServer) { p.Tried, p.SinceLastTry = true, -hour })
+}
+
+// The user's switch: off, the app fetches nothing on its own.
+func TestSilentServerNotWithAutomaticRefreshOff(t *testing.T) {
+	checkSilent(t, "off", false, func(p *SilentServer) { p.Enabled = false })
+}
+
+func TestSilentServerNotWithoutASession(t *testing.T) {
+	checkSilent(t, "no token", false, func(p *SilentServer) { p.HasSession = false })
+}

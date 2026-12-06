@@ -1722,20 +1722,23 @@ func StartProxy(p StartProxyParams) int32 {
 	// would reset the running one's — its streams' path proofs among it.
 	networkGeneration := beginNetworkPathGeneration()
 	// Where its credentials come from (server_creds.go): VK as the signed-in
-	// account, or our server with the app's session — every start, so a change
-	// of source applies from the next. Before the extras: with our server's
-	// credentials the config's are not used (startExtraRelays).
+	// account, our server with the app's session, or — the default — a VK Teams
+	// guest with our server as the reserve (vk_teams.go); every start, so a
+	// change of source applies from the next. Before the extras: with our
+	// server's credentials alone the config's are not used (startExtraRelays).
 	applyCredsSource(p.CredsSource)
-	serverSrc, fromServer := serverCredsSource()
+	credsMode := credsSourceMode()
+	serverSrc, serverMay := serverCredsSource() // our server may give this start credentials
+	fromServer := credsMode == credsModeServer  // our server alone: VK is not asked at all
 	// The extras the moves read (relay_rest.go) are this proxy's.
 	extraRelays := startExtraRelays(p.ExtraRelays)
 	setExtraRelaysConfigured(extraRelays)
 	// And the VK session its fetches go out under when VK refuses anonymous
 	// joins (vk_account.go) — every start, so a sign-in or a sign-out applies
-	// from the next. None with our server's credentials: that start does not
-	// go to VK as anyone.
+	// from the next. None unless the user chose their own account: VK Teams
+	// and our server do not go to VK as anyone.
 	vkCookie, vkUA := p.VKAccount, p.VKAccountUA
-	if fromServer {
+	if credsMode != credsModeVK {
 		vkCookie, vkUA = "", ""
 	}
 	setVKAccountCookie(vkCookie)
@@ -1743,15 +1746,20 @@ func StartProxy(p StartProxyParams) int32 {
 	// out as that browser (vkAccountIdentity).
 	setVKAccountUserAgent(vkUA)
 	// The credentials the slots hold serve only the sign-in they were fetched
-	// under — or the app session, with our server's: a sign-out, a sign-in as
-	// another session, another source or another import drops them.
+	// under — or the app session, with our server's and VK Teams guests': a
+	// sign-out, a sign-in as another session, another mode or another import
+	// drops them.
 	credsAccount := vkAccountKey(vkAccountCookieHeader())
-	if fromServer {
+	switch credsMode {
+	case credsModeServer:
 		credsAccount = serverCredsKey(serverSrc.token)
+	case credsModeTeams:
+		credsAccount = teamsCredsKeyPrefix + serverCredsKey(serverSrc.token)
 	}
 	dropCredsOfAnotherSignIn(credsAccount)
-	// And only our server's are kept on disk, under the app session's key.
-	if fromServer {
+	// And only those two modes' are kept on disk, under the key of the mode
+	// and the app session.
+	if serverMay {
 		beginServerCredsStore(credsAccount)
 	} else {
 		beginServerCredsStore("")
@@ -1796,12 +1804,17 @@ func StartProxy(p StartProxyParams) int32 {
 	// credential reached this start — a cache hit counts — and whether VK sent a
 	// byte back over any connection since it began.
 	evidence := beginStartEvidenceFrom(fromServer)
-	// Where the credentials come from: VK, as the signed-in account, or our
-	// server, which mints them from accounts of its own (server_creds.go).
+	// Where the credentials come from: VK, as the signed-in account, our
+	// server, which mints them from accounts of its own (server_creds.go), or a
+	// VK Teams guest with our server behind it (vk_teams.go).
 	fetch := fetchVkCreds
-	if fromServer {
+	switch credsMode {
+	case credsModeServer:
 		fetch = fetchServerCreds
 		turnLog("[PROXY] Credentials from our server, not VK")
+	case credsModeTeams:
+		fetch = teamsFirst(fetchServerCreds, "our server instead")
+		turnLog("[PROXY] Credentials from VK Teams; the reserve: our server")
 	}
 	globalGetCreds = func(ctx context.Context, lk string, streamID int) (string, string, []string, error) {
 		u, p, a, err := getCredsCached(ctx, lk, streamID, fetch)
@@ -1838,8 +1851,9 @@ func StartProxy(p StartProxyParams) int32 {
 	// Our server's credentials an earlier process fetched for these links, for
 	// the slots that have none of their own: the server gives a device few a
 	// day, and a restart of the program used to spend one
-	// (server_creds_store.go). Only those of this app session.
-	if fromServer {
+	// (server_creds_store.go). Only those of this app session and mode; a VK
+	// Teams guest's are kept the same way, so a restart registers no guest.
+	if serverMay {
 		loadServerCreds(links, credsAccount, extraRelays, time.Now())
 	}
 
@@ -2018,7 +2032,7 @@ func StartProxy(p StartProxyParams) int32 {
 
 	// Our server's credentials state their end: their successors are fetched
 	// ahead of it, not when the relays refuse them (server_creds.go).
-	if fromServer {
+	if serverMay {
 		go renewServerCredsAhead(ctx, links, fetch)
 	}
 
@@ -2044,6 +2058,8 @@ func StartProxy(p StartProxyParams) int32 {
 			turnLog("[PROXY] Startup timeout — no credential from our server reached this start")
 		case startVKUnreachable:
 			turnLog("[PROXY] Startup timeout — no credentials, and VK never sent a byte back over this network since the start began")
+		case startPeerSilent:
+			turnLog("[PROXY] Startup timeout — the relays answered, the server behind them did not (%s)", p.PeerAddr)
 		case startRelaysCarryNothing:
 			turnLog("[PROXY] Startup timeout — the relays granted allocations, and no stream carried a round trip through one within %v", startupTimeout)
 		default:

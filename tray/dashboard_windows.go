@@ -129,11 +129,13 @@ func (a *App) dashboardSnapshot() dashboardSnapshot {
 			checked = append(checked, line)
 		}
 		// Вход в VK (vkaccount.go): со своим аккаунтом без него с 2026-12-02
-		// не подключиться; с нашим сервером (vkaccess.go) он не нужен, и
-		// строка — о сервере. По сохранённому полю, без DPAPI на каждом опросе
-		// окна.
+		// не подключиться; гостем VK Teams и с нашим сервером (vkaccess.go) он
+		// не нужен, и строка — о способе. По сохранённому полю, без DPAPI на
+		// каждом опросе окна.
 		if a.settings.CredsFromServer() {
 			checked = append(checked, "Доступ к VK: наш сервер")
+		} else if !a.settings.CredsAsVKAccount() {
+			checked = append(checked, "Доступ к VK: гость VK Teams")
 		} else if a.settings.VKAccount != "" {
 			checked = append(checked, "Вход в VK выполнен")
 		} else {

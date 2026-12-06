@@ -61,6 +61,10 @@ func TestDashboardConfigAndTraffic(t *testing.T) {
 	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Подписка истекла") {
 		t.Errorf("expired subscription not said: %q", s.config)
 	}
+	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Доступ к VK: гость VK Teams") {
+		t.Errorf("default VK Teams access missing: %q", s.config)
+	}
+	a.settings.VKAccess = winbridge.VKAccessAccount
 	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Нет входа в VK") {
 		t.Errorf("no VK sign-in not said: %q", s.config)
 	}

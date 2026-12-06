@@ -75,13 +75,16 @@ func (s *AppSettings) SetVKAccount(cookie, userAgent string) error {
 // Трей зовёт её перед каждым Connect, переподключение watchdog'а включительно:
 // вход и выход действуют со следующего подключения, как на Android и iOS.
 // Перезапуск транспорта под живым туннелем идёт с сессией своего подключения.
-// С доступом к звонкам через наш сервер (server_creds.go) сессии VK в копии
-// нет, а креды выдаёт сервер.
+// Сессия VK в копии — только со своим аккаунтом (server_creds.go): гостем VK
+// Teams и через наш сервер креды выдают они, без аккаунта VK.
 func ApplyVKAccount(cfg *TunnelConfig, s AppSettings) *TunnelConfig {
 	c := *cfg
 	c.TURN.CredsSource = proxy.CredsSource{}
-	if s.CredsFromServer() {
-		return applyServerCreds(c, s)
+	switch s.EffectiveVKAccess() {
+	case VKAccessServer:
+		return applyAppSessionCreds(c, s, proxy.CredsModeServer)
+	case VKAccessTeams:
+		return applyAppSessionCreds(c, s, proxy.CredsModeTeams)
 	}
 	c.TURN.VKAccount = s.VKAccountCookie()
 	c.TURN.VKAccountUA = ""

@@ -1,5 +1,6 @@
-// Command genico regenerates the Windows application ICO and PNG from the
-// procedural artwork in assets, and optionally writes an HTML preview gallery.
+// Command genico regenerates the Windows application ICO and PNG from
+// Android's icon art in assets/app (assets/app.go), and optionally writes an
+// HTML preview gallery with the drawn tray icons.
 //
 // Run from the repo root:
 //
@@ -50,6 +51,7 @@ func main() {
 		ICO   []byte
 	}{
 		{"app", "Приложение", ico},
+		{"app-newyear", "Приложение · Новый год (15.12–14.01)", assets.BuildNewYearExeICO()},
 		{"tray-connected", "Подключено", assets.IconConnected()},
 		{"tray-troubled", "Подключено, есть проблема", assets.IconTroubled()},
 		{"tray-connecting", "Подключение", assets.IconConnecting()},

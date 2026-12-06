@@ -69,6 +69,12 @@ const (
 	// через DNS-туннель (startServerUnreachable) — эта сеть не пускает. Не
 	// терминальный.
 	ReadyStatusServerUnreachable ReadyStatus = 11
+	// ReadyStatusServerSilent — креды были, релеи ответили — приняли Allocate и
+	// дали серверу permission, — а сервер за ними молчит через все
+	// (startPeerSilent, peer_silence.go; Android f0cda74b). Не терминальный;
+	// трей тут же спрашивает новый конфиг: бот мог перевести пользователя на
+	// другой сервер.
+	ReadyStatusServerSilent ReadyStatus = 14
 )
 
 // Config — параметры TURN-прокси + WireGuard для Windows-клиента.
@@ -485,6 +491,8 @@ func (b *bootState) status() ReadyStatus {
 		return ReadyStatusServerCredsUnavailable
 	case startServerUnreachable:
 		return ReadyStatusServerUnreachable
+	case startPeerSilent:
+		return ReadyStatusServerSilent
 	default:
 		return ReadyStatusError
 	}

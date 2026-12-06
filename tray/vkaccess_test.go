@@ -9,47 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wgkeybot/windows/pkg/proxy"
 	"github.com/wgkeybot/windows/winbridge"
 )
 
 // Доступ к звонкам VK (vkaccess.go, winbridge/server_creds.go). Тесты не
 // трогают папку приложения: APPDATA у каждого своя.
-
-// Выбор при запуске: каждая кнопка — свой выбор, «Решить позже», Esc и
-// закрытое окно — никакого.
-func TestVKAccessDialogChoices(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		msg  uintptr
-		id   uintptr
-		want winbridge.VKAccess
-	}{
-		{"own account", wmCommand, vkAccessIDAccount, winbridge.VKAccessAccount},
-		{"our server", wmCommand, vkAccessIDServer, winbridge.VKAccessServer},
-		{"later", wmCommand, vkAccessIDLater, winbridge.VKAccessUnset},
-		{"closed", wmClose, 0, winbridge.VKAccessUnset},
-	} {
-		var texts []string
-		got, err := runVKAccessDialog(func(w *nativeWindow) {
-			for _, c := range w.controls {
-				texts = append(texts, c.text)
-			}
-			pPostMessage.Call(w.hwnd, tc.msg, tc.id, 0)
-		})
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if got != tc.want {
-			t.Errorf("%s: chose %q, want %q", tc.name, got, tc.want)
-		}
-		all := strings.Join(texts, "\n")
-		for _, want := range []string{vkAccessBody, vkAccessRecommended, vkAccessAccountRisks, vkAccessServerDesc, vkAccessLater} {
-			if !strings.Contains(all, want) {
-				t.Errorf("%s: the dialog does not say %q", tc.name, want)
-			}
-		}
-	}
-}
 
 // Вопрос с несколькими ответами: номер нажатой кнопки; последняя — отмена,
 // как Esc и закрытое окно; Enter — первая.
@@ -85,10 +50,10 @@ func TestChoiceDialog(t *testing.T) {
 	}
 }
 
-// С нашим сервером подключение идёт без сессии VK и без своего звонка, с
-// сессией приложения и путями к API; со своим аккаунтом и без выбора — как
-// до выбора.
-func TestApplyVKAccountWithOurServer(t *testing.T) {
+// Гостем VK Teams — и без выбора — подключение идёт без сессии VK и без своего
+// звонка, с сессией приложения и путями к API: наш сервер — запасной. Так же
+// только через наш сервер; со своим аккаунтом — сессия VK и никакого сервера.
+func TestApplyVKAccountByAccess(t *testing.T) {
 	prevVersion := winbridge.AppVersion
 	winbridge.AppVersion = "2.9.0-test"
 	t.Cleanup(func() { winbridge.AppVersion = prevVersion })
@@ -98,27 +63,29 @@ func TestApplyVKAccountWithOurServer(t *testing.T) {
 	}
 	s.AccessToken = "app-session"
 
-	for _, access := range []winbridge.VKAccess{winbridge.VKAccessUnset, winbridge.VKAccessAccount} {
+	for access, mode := range map[winbridge.VKAccess]string{
+		winbridge.VKAccessUnset:  proxy.CredsModeTeams,
+		winbridge.VKAccessTeams:  proxy.CredsModeTeams,
+		winbridge.VKAccessServer: proxy.CredsModeServer,
+	} {
 		s.VKAccess = access
 		cfg := winbridge.ApplyVKAccount(&winbridge.TunnelConfig{}, s)
-		if cfg.TURN.VKAccount != testVKCookie || cfg.TURN.CredsSource.Server {
-			t.Errorf("%q: VK account %q, from our server %v", access, cfg.TURN.VKAccount, cfg.TURN.CredsSource.Server)
+		src := cfg.TURN.CredsSource
+		if cfg.TURN.VKAccount != "" || cfg.TURN.VKAccountUA != "" || src.AsVKAccount() {
+			t.Errorf("%q: the start carries the VK session", access)
+		}
+		if src.Mode != mode || src.Token != "app-session" || src.AppVersion != "2.9.0" || src.API == nil {
+			t.Errorf("%q: mode %q, token %v, version %q, API %v", access, src.Mode, src.Token == "app-session", src.AppVersion, src.API != nil)
 		}
 	}
 
-	s.VKAccess = winbridge.VKAccessServer
+	// Обратно на свой аккаунт: Teams и сервер из конфига уходят.
+	s.VKAccess = winbridge.VKAccessTeams
 	cfg := winbridge.ApplyVKAccount(&winbridge.TunnelConfig{}, s)
-	src := cfg.TURN.CredsSource
-	if cfg.TURN.VKAccount != "" || cfg.TURN.VKAccountUA != "" {
-		t.Error("a start on our server's credentials carries the VK session")
-	}
-	if !src.Server || src.Token != "app-session" || src.AppVersion != "2.9.0" || src.API == nil {
-		t.Errorf("source: server %v, token %v, version %q, API %v", src.Server, src.Token == "app-session", src.AppVersion, src.API != nil)
-	}
-	// Обратно на свой аккаунт: сервер из конфига уходит.
 	s.VKAccess = winbridge.VKAccessAccount
-	if back := winbridge.ApplyVKAccount(cfg, s); back.TURN.CredsSource.Server || back.TURN.VKAccount != testVKCookie {
-		t.Error("the account after the server kept the server's source")
+	back := winbridge.ApplyVKAccount(cfg, s)
+	if !back.TURN.CredsSource.AsVKAccount() || back.TURN.CredsSource.Token != "" || back.TURN.VKAccount != testVKCookie {
+		t.Errorf("the account after Teams: mode %q, VK account %v", back.TURN.CredsSource.Mode, back.TURN.VKAccount == testVKCookie)
 	}
 }
 
@@ -188,44 +155,34 @@ func TestServerCredsStoreSealsWithDPAPI(t *testing.T) {
 	}
 }
 
-// Выбор хранится в settings.json; чужое значение — как без выбора.
+// Выбор хранится в settings.json под ключом, новым с VK Teams: без выбора —
+// гостем VK Teams; выбор, сохранённый до VK Teams, и чужое значение — как без
+// выбора.
 func TestVKAccessSetting(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)
 	s := winbridge.LoadSettings()
-	if s.VKAccess != winbridge.VKAccessUnset || s.CredsFromServer() {
-		t.Fatalf("fresh settings: %q", s.VKAccess)
+	if s.VKAccess != winbridge.VKAccessUnset || s.EffectiveVKAccess() != winbridge.VKAccessTeams ||
+		s.CredsFromServer() || s.CredsAsVKAccount() {
+		t.Fatalf("fresh settings: %q, effective %q", s.VKAccess, s.EffectiveVKAccess())
 	}
 	s.VKAccess = winbridge.VKAccessServer
 	winbridge.SaveSettings(s)
 	if got := winbridge.LoadSettings(); got.VKAccess != winbridge.VKAccessServer || !got.CredsFromServer() {
 		t.Fatalf("read back %q", got.VKAccess)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "WgKeyBot", "settings.json"), []byte(`{"vk_access":"vk"}`), 0o600); err != nil {
-		t.Fatal(err)
+	s.VKAccess = winbridge.VKAccessAccount
+	winbridge.SaveSettings(s)
+	if got := winbridge.LoadSettings(); !got.CredsAsVKAccount() || got.CredsFromServer() {
+		t.Fatalf("read back %q", got.VKAccess)
 	}
-	if got := winbridge.LoadSettings(); got.VKAccess != winbridge.VKAccessUnset {
-		t.Fatalf("an unknown value read as %q", got.VKAccess)
-	}
-}
-
-// Выбор спрашивается один раз за процесс, пока его нет и есть конфиг.
-func TestVKAccessIsAskedOnceWithAConfig(t *testing.T) {
-	a := &App{}
-	if a.shouldAskVKAccess() {
-		t.Error("asked without a config")
-	}
-	a.savedConfig = &winbridge.TunnelConfig{}
-	if !a.shouldAskVKAccess() {
-		t.Error("not asked with a config and no choice")
-	}
-	a.settings.VKAccess = winbridge.VKAccessAccount
-	if a.shouldAskVKAccess() {
-		t.Error("asked with a choice made")
-	}
-	a.settings.VKAccess = winbridge.VKAccessUnset
-	a.vkAccessAsked.Store(true)
-	if a.shouldAskVKAccess() {
-		t.Error("asked twice in one process")
+	path := filepath.Join(dir, "WgKeyBot", "settings.json")
+	for _, raw := range []string{`{"vk_access":"account"}`, `{"vk_access":"server"}`, `{"vk_access_after_teams":"vk"}`} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := winbridge.LoadSettings(); got.VKAccess != winbridge.VKAccessUnset || got.EffectiveVKAccess() != winbridge.VKAccessTeams {
+			t.Fatalf("%s read as %q", raw, got.VKAccess)
+		}
 	}
 }

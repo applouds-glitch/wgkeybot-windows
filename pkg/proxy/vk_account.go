@@ -223,8 +223,17 @@ func dropCredsOfAnotherSignIn(account string) {
 // to next (vkAccountKey or serverCredsKey values, never printed: they are
 // digests of the session).
 func accountChange(prev, next string) string {
-	prevServer, nextServer := strings.HasPrefix(prev, "server:"), strings.HasPrefix(next, "server:")
+	prevServer, nextServer := strings.HasPrefix(prev, serverCredsKeyPrefix), strings.HasPrefix(next, serverCredsKeyPrefix)
+	prevTeams, nextTeams := strings.HasPrefix(prev, teamsCredsKeyPrefix), strings.HasPrefix(next, teamsCredsKeyPrefix)
 	switch {
+	case prevTeams && nextTeams:
+		return "Another app session behind VK Teams"
+	case nextTeams:
+		return "Credentials from VK Teams"
+	case prevTeams && nextServer:
+		return "Credentials from our server alone"
+	case prevTeams:
+		return "Credentials from VK"
 	case prevServer && nextServer:
 		return "Another app session with our server"
 	case nextServer:
