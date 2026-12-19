@@ -20,9 +20,10 @@ func TestNativeWindowControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.dispose()
-	// WS_CLIPCHILDREN leaves group box interiors unpainted.
-	if style, _, _ := user32dll.NewProc("GetWindowLongW").Call(w.hwnd, ^uintptr(15)); style&0x02000000 != 0 {
-		t.Fatal("native window must not clip children")
+	// The window paints its own background, group frames included, and so
+	// must clip its controls out of it.
+	if style, _, _ := user32dll.NewProc("GetWindowLongW").Call(w.hwnd, ^uintptr(15)); style&0x02000000 == 0 {
+		t.Fatal("native window must clip children")
 	}
 	edit := w.add("EDIT", "", 0x00800000|wsTabstop, 10, 20, 20, 420, 28, 0)
 	edit.setText("Проверка Unicode — VPN & SOCKS")
@@ -33,8 +34,27 @@ func TestNativeWindowControls(t *testing.T) {
 	}
 	button := w.add("BUTTON", "VPN", bsRadiobutton|wsTabstop, 11, 20, 70, 120, 26, 0)
 	button.check(true)
-	if got, _, _ := pSendMessage.Call(button.hwnd, 0x00f0, 0, 0); got != 1 {
+	if !button.checked || button.kind != kindRadio {
 		t.Fatal("radio check not applied")
+	}
+	// A group frame is drawn by the window: no control of its own.
+	box := w.add("BUTTON", "Группа", bsGroupbox, 0, 10, 10, 440, 100, 0)
+	box.setText("Другая")
+	box.show(false)
+	box.enable(false)
+	if box.hwnd != 0 || box.kind != kindPanel {
+		t.Fatal("a group box became a control")
+	}
+	list := w.add("LISTBOX", "", wsTabstop, 12, 20, 100, 200, 60, 0)
+	list.setItems([]string{"🇦🇹 Austria", "Germany"}, 1)
+	if got := list.selection(); got != 1 {
+		t.Fatalf("list selection %d", got)
+	}
+	if code, rest := splitFlag("🇦🇹 Austria"); code != "AT" || rest != "Austria" {
+		t.Fatalf("flag: %q %q", code, rest)
+	}
+	if code, rest := splitFlag("Germany"); code != "" || rest != "Germany" {
+		t.Fatalf("no flag: %q %q", code, rest)
 	}
 	button.enable(false)
 	if got, _, _ := user32dll.NewProc("IsWindowEnabled").Call(button.hwnd); got != 0 {

@@ -25,7 +25,7 @@ const (
 	silentServerTitle     = "Подключение"
 	silentServerChecking  = "Сервер не отвечает. Проверяем, не выдал ли бот новый конфиг…"
 	silentServerNewConfig = "Бот выдал новый конфиг. Подключаемся с ним"
-	silentServerLater     = "Бот выдал новый конфиг — он применится при следующем подключении"
+	silentServerLater     = "Бот выдал новый конфиг, он применится при следующем подключении"
 )
 
 // refreshAfterSilentServer запрашивает конфиг вне расписания после

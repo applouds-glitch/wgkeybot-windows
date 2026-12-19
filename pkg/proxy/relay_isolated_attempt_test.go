@@ -37,7 +37,7 @@ func TestIsolatedTCPAttemptFailure(t *testing.T) {
 		opErr("connect", relayResetErrnos[0]),
 		silence,
 		fmt.Errorf("%w %s", errors.New(pionFailedToRetransmit), "key"),
-		fmt.Errorf("%w within %v", errAllocateSilent, relayTCPAllocateTimeout),
+		fmt.Errorf("%w within %v", errAllocateSilent, relayTCPAllocateTimeout.get()),
 		io.EOF,
 		io.ErrUnexpectedEOF,
 	} {
@@ -68,23 +68,20 @@ func blackholeNthRelayDial(t *testing.T, nth int32) {
 	t.Helper()
 	hole := listenTCPRelay(t)
 	silentTCPRelay(hole)
-	prev := dialRelayTCP
+	prev := dialRelayTCP.get()
 	var dialed atomic.Int32
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 		if dialed.Add(1) == nth {
 			return prev(ctx, d, hole.Addr().String())
 		}
 		return prev(ctx, d, addr)
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 }
 
 // shortTCPAllocate gives an Allocate over TCP a deadline the test can wait out.
 func shortTCPAllocate(t *testing.T) {
 	t.Helper()
-	prev := relayTCPAllocateTimeout
-	relayTCPAllocateTimeout = 2 * time.Second
-	t.Cleanup(func() { relayTCPAllocateTimeout = prev })
+	setTunable(t, relayTCPAllocateTimeout, 2*time.Second)
 }
 
 // End to end: an Allocate that meets silence over TCP while a sibling is up on

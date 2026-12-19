@@ -1872,8 +1872,8 @@ func StartProxy(p StartProxyParams) int32 {
 	// ── Local listener ────────────────────────────────────────────────────────
 	lc, err := net.ListenPacket("udp", listenAddr)
 	if err != nil {
-		turnLog("[PROXY] ListenPacket failed: %v", err)
-		return -1
+		turnLog("[PROXY] ListenPacket failed: %v — the local port is taken by another app; VK is not asked", err)
+		return startLocalPortBusy
 	}
 	context.AfterFunc(ctx, func() { lc.Close() })
 	turnMutex.Lock()

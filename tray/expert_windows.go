@@ -117,7 +117,7 @@ func linkVerdictText(n int, code int32) string {
 	case winbridge.LinkCheckRequiresAuth:
 		// С 2026-12-02 VK отвечает так на любую ссылку: проверка анонимная
 		// (proxy.CheckVKLink), а анонимно VK в звонки не пускает.
-		return fmt.Sprintf("Ссылка %d: VK требует вход в аккаунт — анонимно звонок не проверить", n)
+		return fmt.Sprintf("Ссылка %d: VK требует вход в аккаунт, анонимно звонок не проверить", n)
 	case winbridge.LinkCheckUnavailable:
 		return fmt.Sprintf("Ссылка %d: звонок завершён или ссылка неверна", n)
 	case winbridge.LinkCheckCaptcha:
@@ -163,7 +163,7 @@ func (a *App) runExpertWindow() {
 		configLinks = expert.SplitConfigLinks(saved.TURN.VKLink)
 	}
 
-	w, err := newNativeWindow("Режим эксперта", 600, 562, 0)
+	w, err := newNativeWindow("Режим эксперта", 600, 654, 0)
 	if err != nil {
 		log.Printf("[UI] expert: %v", err)
 		go ShowError("Режим эксперта", "Не удалось открыть окно.")
@@ -176,40 +176,40 @@ func (a *App) runExpertWindow() {
 	const editStyle = 0x00800000 | 0x0080 | wsTabstop                                 // WS_BORDER | ES_AUTOHSCROLL
 	const multiStyle = 0x00800000 | 0x00200000 | 0x0004 | 0x0040 | 0x1000 | wsTabstop // + WS_VSCROLL, ES_MULTILINE, ES_AUTOVSCROLL, ES_WANTRETURN
 
-	w.label("Режим эксперта", 24, 14, 552, 30, 1)
-	enabled := w.add("BUTTON", "Переопределить настройки из конфига бота", bsCheckbox|wsTabstop|wsGroup, idExpEnabled, 24, 48, 552, 24, 0)
-	w.label("Действует при следующем подключении. Выключение режима возвращает конфиг таким, каким его выдал бот; значения сохраняются.", 24, 74, 552, 36, 0)
+	w.label("Режим эксперта", 24, 12, 552, 32, fontTitle)
+	enabled := w.add("BUTTON", "Переопределить настройки из конфига бота", bsCheckbox|wsTabstop|wsGroup, idExpEnabled, 24, 50, 552, 28, 0)
+	w.label("Действует при следующем подключении. Выключение режима возвращает конфиг таким, каким его выдал бот; значения сохраняются.", 24, 80, 552, 36, fontBody).tone = toneDim
 
-	w.add("BUTTON", "MTU туннеля", bsGroupbox, 0, 24, 114, 552, 72, 0)
+	w.add("BUTTON", "MTU туннеля", bsGroupbox, 0, 24, 132, 552, 90, 0)
 	mtuRadios := []*nativeControl{
-		w.add("BUTTON", cfgMTU, bsRadiobutton|wsTabstop|wsGroup, idExpMTUConfig, 40, 136, 190, 24, 0),
-		w.add("BUTTON", "1200", bsRadiobutton|wsTabstop, idExpMTU1200, 236, 136, 70, 24, 0),
-		w.add("BUTTON", "1280", bsRadiobutton|wsTabstop, idExpMTU1280, 310, 136, 70, 24, 0),
-		w.add("BUTTON", "Своё:", bsRadiobutton|wsTabstop, idExpMTUCustom, 386, 136, 76, 24, 0),
+		w.add("BUTTON", cfgMTU, bsRadiobutton|wsTabstop|wsGroup, idExpMTUConfig, 40, 150, 190, 30, 0),
+		w.add("BUTTON", "1200", bsRadiobutton|wsTabstop, idExpMTU1200, 236, 150, 70, 30, 0),
+		w.add("BUTTON", "1280", bsRadiobutton|wsTabstop, idExpMTU1280, 312, 150, 70, 30, 0),
+		w.add("BUTTON", "Своё:", bsRadiobutton|wsTabstop, idExpMTUCustom, 388, 150, 76, 30, 0),
 	}
-	mtuEdit := w.add("EDIT", "", editStyle|0x2000, 0, 466, 134, 94, 26, 0) // ES_NUMBER
-	w.label("1200 — запас для сотовых сетей, 1280 — как выдаёт бот, своё — от 1000 до 1500", 40, 162, 520, 20, 0)
+	mtuEdit := w.add("EDIT", "", editStyle|0x2000, 0, 470, 150, 90, 30, 0) // ES_NUMBER
+	w.label("1200: запас для сотовых сетей, 1280: как выдаёт бот, своё: от 1000 до 1500", 40, 190, 520, 20, fontBody).tone = toneDim
 
-	w.add("BUTTON", "DNS внутри туннеля", bsGroupbox, 0, 24, 192, 552, 100, 0)
-	dnsConfig := w.add("BUTTON", cfgDNS, bsRadiobutton|wsTabstop|wsGroup, idExpDNSConfig, 40, 214, 520, 24, 0)
-	dnsCustom := w.add("BUTTON", "Свои:", bsRadiobutton|wsTabstop, idExpDNSCustom, 40, 240, 72, 24, 0)
-	dnsEdit := w.add("EDIT", "", editStyle, 0, 116, 238, 444, 26, 0)
+	w.add("BUTTON", "DNS внутри туннеля", bsGroupbox, 0, 24, 238, 552, 126, 0)
+	dnsConfig := w.add("BUTTON", cfgDNS, bsRadiobutton|wsTabstop|wsGroup, idExpDNSConfig, 40, 256, 520, 30, 0)
+	dnsCustom := w.add("BUTTON", "Свои:", bsRadiobutton|wsTabstop, idExpDNSCustom, 40, 292, 76, 30, 0)
+	dnsEdit := w.add("EDIT", "", editStyle, 0, 122, 292, 438, 30, 0)
 	var presets []*nativeControl
 	for i, p := range dnsPresets {
-		presets = append(presets, w.add("BUTTON", p.name, wsTabstop, idExpDNSPreset0+i, 40+i*104, 266, 96, 24, 0))
+		presets = append(presets, w.add("BUTTON", p.name, wsTabstop, idExpDNSPreset0+i, 40+i*105, 328, 100, 26, 0))
 	}
 
-	w.add("BUTTON", "Ссылки на VK-звонки", bsGroupbox, 0, 24, 298, 552, 212, 0)
-	w.label("Свои ссылки — по одной на строку, до 8; пусто — ссылки из конфига. Каждая ссылка — отдельные креды, а каждые креды могут стоить капчи.", 40, 318, 520, 36, 0)
-	linksEdit := w.add("EDIT", "", multiStyle, 0, 40, 356, 520, 58, 0)
+	w.add("BUTTON", "Ссылки на VK-звонки", bsGroupbox, 0, 24, 380, 552, 220, 0)
+	w.label("Свои ссылки: по одной на строку, до 8; если пусто, берутся ссылки из конфига. У каждой ссылки отдельные креды, а каждые креды могут стоить капчи.", 40, 396, 520, 36, fontBody).tone = toneDim
+	linksEdit := w.add("EDIT", "", multiStyle, 0, 40, 436, 520, 62, 0)
 	pSendMessage.Call(linksEdit.hwnd, 0x00c5, 4096, 0) // EM_SETLIMITTEXT
-	checkOwn := w.add("BUTTON", "Проверить", wsTabstop, idExpCheckOwn, 40, 420, 120, 28, 0)
-	checkConfig := w.add("BUTTON", fmt.Sprintf("Проверить ссылки из конфига (%d)", len(configLinks)), wsTabstop, idExpCheckConfig, 170, 420, 280, 28, 0)
-	results := w.add("EDIT", "", 0x00800000|0x00200000|0x0004|0x0040|0x0800|wsTabstop, 0, 40, 454, 520, 50, 0) // read-only
+	checkOwn := w.add("BUTTON", "Проверить", wsTabstop, idExpCheckOwn, 40, 506, 120, 28, 0)
+	checkConfig := w.add("BUTTON", fmt.Sprintf("Проверить ссылки из конфига (%d)", len(configLinks)), wsTabstop, idExpCheckConfig, 170, 506, 280, 28, 0)
+	results := w.add("EDIT", "", 0x00800000|0x00200000|0x0004|0x0040|0x0800|wsTabstop, 0, 40, 542, 520, 46, 0) // read-only
 
-	status := w.label("", 24, 520, 330, 36, 0)
-	w.add("BUTTON", "Сохранить", bsPushbutton|wsTabstop|wsGroup, idExpSave, 372, 522, 100, 30, 0)
-	w.add("BUTTON", "Закрыть", wsTabstop, 2, 480, 522, 96, 30, 0)
+	status := w.label("", 24, 610, 330, 36, fontBody)
+	w.add("BUTTON", "Сохранить", bsPushbutton|wsTabstop|wsGroup, idExpSave, 372, 612, 100, 30, 0).variant = variantPrimary
+	w.add("BUTTON", "Закрыть", wsTabstop, 2, 480, 612, 96, 30, 0)
 
 	// Состояние окна — только на его потоке.
 	on := e.Enabled
@@ -260,7 +260,7 @@ func (a *App) runExpertWindow() {
 		case 3:
 			mtu, err := strconv.Atoi(strings.TrimSpace(editText(mtuEdit)))
 			if err != nil || !expert.ValidMTU(mtu) {
-				status.setText("Введите MTU — число от 1000 до 1500")
+				status.setText("Введите MTU: число от 1000 до 1500")
 				return
 			}
 			next.MTU = mtu

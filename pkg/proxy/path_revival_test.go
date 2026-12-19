@@ -350,7 +350,7 @@ func TestASiblingGettingThroughDoesNotCutARelaysAnswer(t *testing.T) {
 // reset, which is the relay's packet reaching us, nor any answer.
 func TestWhoIsParkedWhileThePathIsDark(t *testing.T) {
 	reset, pipe := relayResetErrnos[0], relayResetErrnos[len(relayResetErrnos)-1]
-	giveUp := fmt.Errorf("%w: no progress for %v: %w", errRelayFlowTimedOut, relayTCPUserTimeout, opErr("write", pipe))
+	giveUp := fmt.Errorf("%w: no progress for %v: %w", errRelayFlowTimedOut, relayTCPUserTimeout.get(), opErr("write", pipe))
 	silence := fmt.Errorf("TURN TCP dial: %w", opErr("connect", relayTimedOutErrnos[0]))
 	for name, err := range map[string]error{
 		"connect timed out":           fmt.Errorf("TURN TCP dial: %w", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}),
@@ -435,15 +435,14 @@ type relayDials struct {
 func stageRelayDials(t *testing.T) *relayDials {
 	t.Helper()
 	dials := &relayDials{}
-	prev := dialRelayTCP
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, to string) (net.Conn, error) {
+	prev := dialRelayTCP.get()
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, to string) (net.Conn, error) {
 		dials.tried.Add(1)
 		if dials.dark.Load() {
 			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 		}
 		return prev(ctx, d, to)
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 	return dials
 }
 

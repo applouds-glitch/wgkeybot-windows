@@ -103,9 +103,9 @@ func ApplyVKAccount(cfg *TunnelConfig, s AppSettings) *TunnelConfig {
 // в причине TURN fatal из pkg/proxy (vk_account.go): watchdog отдаёт трею
 // текст ошибки перезапуска, и трей узнаёт отказ по ним (TurnFatalError).
 const (
-	msgCallRequiresAuth  = "VK закрыл анонимный доступ к звонкам — для подключения нужен вход в аккаунт VK (CALL_REQUIRES_AUTH)"
-	msgVKAccountRejected = "VK больше не принимает сохранённый вход в аккаунт VK — нужно войти снова (VK_LOGIN_REJECTED)"
-	msgVKAccountBanned   = "VK сообщает, что этот аккаунт удалён, заблокирован или заморожен, и для звонков его использовать нельзя — проверьте его в VK или войдите в другой аккаунт (VK_ACCOUNT_BANNED)"
+	msgCallRequiresAuth  = "VK закрыл анонимный доступ к звонкам: для подключения нужен вход в аккаунт VK (CALL_REQUIRES_AUTH)"
+	msgVKAccountRejected = "VK больше не принимает сохранённый вход в аккаунт VK: нужно войти снова (VK_LOGIN_REJECTED)"
+	msgVKAccountBanned   = "VK сообщает, что этот аккаунт удалён, заблокирован или заморожен, и для звонков его использовать нельзя: проверьте его в VK или войдите в другой аккаунт (VK_ACCOUNT_BANNED)"
 )
 
 var (

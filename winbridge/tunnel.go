@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,6 +105,12 @@ type Manager struct {
 	netWatch  *NetworkWatcher
 	connected bool
 
+	// dnsFilter — фильтры WFP, которые не пускают DNS мимо туннеля WireGuard
+	// (dnsfilter.go), в режиме VPN; dnsUnfiltered — Windows их не дала, и
+	// туннель работает без них.
+	dnsFilter     *dnsFilter
+	dnsUnfiltered bool
+
 	// netLost — физический шлюз был и пропал. Ведёт CheckNetworkChange; без
 	// сети watchdog не объявляет туннель мёртвым. Если шлюза не было с самого
 	// подключения (SOCKS-режим на аплинке без next-hop, например PPPoE), флаг
@@ -123,6 +130,14 @@ type Manager struct {
 	// идёт по нему.
 	ownCalls  VKOwnCallStore
 	onOwnCall atomic.Bool
+
+	// vless — план подключения по VLESS (vless_tunnel.go, UseVLESS); nil —
+	// через релеи VK. xray — его живое подключение.
+	vless *VLESSPlan
+	xray  *vlessRun
+	// xraySwitching — идёт смена сервера VLESS (SwitchVLESSServer): сторож
+	// не считает Xray упавшим, Stats не показывает «рукопожатие».
+	xraySwitching atomic.Bool
 }
 
 // NewManager создаёт Manager для заданного конфига в режиме VPN.
@@ -210,6 +225,37 @@ func serverSilent(overTCP bool) error {
 	return serverSilentError{relays: relaysCarryNothing(overTCP)}
 }
 
+// LocalPortBusyError — локальный порт WireGuard (#@wgt:LocalPort) занят
+// другим приложением, скорее всего другим VPN-клиентом (Android 10e51a86,
+// wgk_local_port_busy). До VK и релеев дело не дошло: это не провал релеев
+// (в счёт резервного режима не идёт) и не повод предлагать TCP или резервный
+// режим, который занимает тот же порт. Повтор не терминальный: приложение
+// может порт отпустить.
+type LocalPortBusyError struct{ Port int }
+
+func (e *LocalPortBusyError) Error() string {
+	where := "локальный порт"
+	if e.Port > 0 {
+		where = fmt.Sprintf("локальный порт 127.0.0.1:%d", e.Port)
+	}
+	return "Не удаётся подключиться: " + where + " занят другим приложением, скорее всего другим VPN-клиентом. " +
+		"Закройте его (или перезагрузите компьютер) и подключитесь снова."
+}
+
+func localPortBusy(listenAddr string) error {
+	_, port, _ := net.SplitHostPort(listenAddr)
+	n, _ := strconv.Atoi(port)
+	log.Printf("[Manager] The local port %s is taken by another app — not retrying another transport or the reserve mode", listenAddr)
+	return &LocalPortBusyError{Port: n}
+}
+
+// IsLocalPortBusy сообщает, что подключение не прошло из-за занятого
+// локального порта.
+func IsLocalPortBusy(err error) bool {
+	var e *LocalPortBusyError
+	return errors.As(err, &e)
+}
+
 // IsServerSilent сообщает, что подключение не прошло потому, что сервер молчал
 // за отвечавшими релеями.
 func IsServerSilent(err error) bool {
@@ -280,6 +326,16 @@ func (m *Manager) Connect(ctx context.Context) error {
 		return fmt.Errorf("tunnel already connected")
 	}
 
+	// По VLESS — Xray вместо TURN и WireGuard (vless_tunnel.go).
+	if m.vless != nil {
+		if err := m.connectXray(ctx); err != nil {
+			return err
+		}
+		m.connected = true
+		log.Printf("[Manager] VLESS connected")
+		return nil
+	}
+
 	// Clean up partial state on failure or cancellation — the caller may
 	// cancel ctx and call Disconnect concurrently; this defer ensures
 	// routeMgr and tunnel are freed even if Disconnect never reaches them.
@@ -292,6 +348,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 			m.socks.Close()
 			m.socks = nil
 		}
+		m.closeDNSFilterLocked()
 		if m.tunnel != nil {
 			m.tunnel.Stop()
 			m.tunnel = nil
@@ -481,6 +538,8 @@ func (m *Manager) Connect(ctx context.Context) error {
 			return errServerCredsUnavailable
 		case proxy.ReadyStatusServerUnreachable:
 			return errServerUnreachable
+		case proxy.ReadyStatusLocalPortBusy:
+			return localPortBusy(t.ListenAddr())
 		default:
 			return fmt.Errorf("TURN proxy failed (status %d)", status)
 		}
@@ -572,6 +631,20 @@ func (m *Manager) Connect(ctx context.Context) error {
 		if err := AddVPNRoutes(luid, cfg.AllowedIPs); err != nil {
 			log.Printf("[Manager] Warning: add VPN routes: %v", err)
 		}
+
+		// 12a. DNS — только через туннель (dnsfilter.go). Не дала Windows
+		//      поставить фильтры — лучше VPN с такой утечкой, чем никакого:
+		//      до фильтров он так и работал, а окно об этом скажет.
+		m.dnsFilter, err = blockDNSOutsideTunnel(luid, cfg.DNS)
+		m.dnsUnfiltered = err != nil
+		switch {
+		case err != nil:
+			log.Printf("[Manager] Warning: Windows refused the filters that keep DNS inside the tunnel, running without them: %v", err)
+		case m.dnsFilter == nil:
+			log.Printf("[Manager] The config names no DNS server: DNS is left as it is")
+		default:
+			log.Printf("[Manager] DNS is blocked outside the tunnel")
+		}
 	}
 
 	// 12b. Резервный режим судят по первому рукопожатию (reserve.go): без него
@@ -602,12 +675,12 @@ func (m *Manager) Connect(ctx context.Context) error {
 // лечит вход в VK, — в vkaccount.go. msgVKUnreachable и msgRelaysCarryNothing*
 // — не терминальные.
 const (
-	msgCallUnavailable = "VK-звонок завершён/удалён или ссылка недействительна (CALL_UNAVAILABLE) — получите новую ссылку и обновите конфиг"
-	msgTurnFatal       = "TURN недоступен: %s — попробуйте позже или обновите конфиг"
-	msgVKUnreachable   = "VK не отвечает через эту сеть — подключиться не получится. Проверьте, есть ли интернет (вход в сеть Wi-Fi через браузер, оплата у провайдера), или попробуйте другую сеть"
+	msgCallUnavailable = "VK-звонок завершён/удалён или ссылка недействительна (CALL_UNAVAILABLE): получите новую ссылку и обновите конфиг"
+	msgTurnFatal       = "TURN недоступен: %s. Попробуйте позже или обновите конфиг"
+	msgVKUnreachable   = "VK не отвечает через эту сеть, подключиться не получится. Проверьте, есть ли интернет (вход в сеть Wi-Fi через браузер, оплата у провайдера), или попробуйте другую сеть"
 
 	msgRelaysCarryNothingUDP = "Релеи VK отвечают, но данные через них не доходят. Если это мобильная сеть или раздача с телефона (например, Ростелеком), выберите в меню «Транспорт до релеев» → TCP и подключитесь снова"
-	msgRelaysCarryNothingTCP = "Релеи VK отвечают, но сервер через них не отвечает — попробуйте позже или обновите конфиг"
+	msgRelaysCarryNothingTCP = "Релеи VK отвечают, но сервер через них не отвечает: попробуйте позже или обновите конфиг"
 )
 
 // errNotConnected — перезапуск транспорта запрошен у отключённого туннеля.
@@ -699,6 +772,11 @@ func (m *Manager) awaitTransport(ctx context.Context, t *proxy.Tunnel) error {
 			return errServerCredsUnavailable
 		case proxy.ReadyStatusServerUnreachable:
 			return errServerUnreachable
+		case proxy.ReadyStatusLocalPortBusy:
+			// Прежний слушатель был наш и остановлен первым: порт за это время
+			// занял кто-то другой. Он может его отпустить — следующий шаг
+			// сторожа решает (Android TurnProxyManager, Rebuild.Done).
+			return localPortBusy(t.ListenAddr())
 		default:
 			return fmt.Errorf("TURN transport failed to start (status %d)", status)
 		}
@@ -711,6 +789,10 @@ func (m *Manager) Disconnect() {
 	defer m.mu.Unlock()
 
 	if !m.connected {
+		return
+	}
+	if m.vless != nil {
+		m.disconnectXrayLocked()
 		return
 	}
 
@@ -734,6 +816,8 @@ func (m *Manager) Disconnect() {
 		RemoveVPNRoutes(m.wgLUID, cfg.AllowedIPs)
 		m.wgLUID = 0
 	}
+	// Трафик уже идёт мимо туннеля — и DNS пора.
+	m.closeDNSFilterLocked()
 
 	// Останавливаем тоннель (TURN + WireGuard)
 	if m.tunnel != nil {
@@ -750,6 +834,13 @@ func (m *Manager) Disconnect() {
 
 	m.connected = false
 	log.Printf("[Manager] Tunnel %q disconnected", cfg.Name)
+}
+
+// closeDNSFilterLocked снимает фильтры DNS (dnsfilter.go). Под m.mu.
+func (m *Manager) closeDNSFilterLocked() {
+	m.dnsFilter.Close()
+	m.dnsFilter = nil
+	m.dnsUnfiltered = false
 }
 
 // TunnelStats — снимок состояния туннеля для отображения пользователю.
@@ -770,6 +861,18 @@ type TunnelStats struct {
 	// DNSStream — его поток через DNS-туннель до шлюза.
 	ReserveMode bool
 	DNSStream   proxy.DNSTransportStatus
+	// VLESS — подключение идёт по VLESS (vless_tunnel.go), VLESSServer — на
+	// этом сервере подписки (его подпись, vless.ServerLabel: у сервера без
+	// имени — «Сервер N»). LastHandshake у него — «сейчас», пока Xray
+	// работает.
+	VLESS       bool
+	VLESSServer string
+	// VLESSSwitching — идёт смена сервера VLESS (SwitchVLESSServer).
+	VLESSSwitching bool
+	// Unfiltered — режим VPN работает без фильтров WFP: Windows их не дала.
+	// Мимо туннеля идут запросы DNS (dnsfilter.go), а по VLESS и IPv6
+	// (vlessBlockLeaks).
+	Unfiltered bool
 }
 
 // RelaysSilentShown — сколько путь должен молчать, чтобы трей сказал «Релеи не
@@ -802,17 +905,21 @@ func (m *Manager) Stats() TunnelStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.connected && m.vless != nil {
+		return m.statsXrayLocked()
+	}
 	if !m.connected || m.tunnel == nil {
 		return TunnelStats{}
 	}
 
 	uapi, err := m.tunnel.IpcGet()
 	if err != nil {
-		return m.withReserve(TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence(), PeerConflict: m.tunnel.PeerConflict()})
+		return m.withReserve(TunnelStats{Connected: true, PathSilent: m.tunnel.PathSilence(), PeerConflict: m.tunnel.PeerConflict(), Unfiltered: m.dnsUnfiltered})
 	}
 	st := parseWGStats(uapi)
 	st.PathSilent = m.tunnel.PathSilence()
 	st.PeerConflict = m.tunnel.PeerConflict()
+	st.Unfiltered = m.dnsUnfiltered
 	return m.withReserve(st)
 }
 
@@ -876,6 +983,10 @@ func (m *Manager) SolveCaptcha(answer string) {
 // идемпотентны, повторный вызов без изменений ничего не делает.
 func (m *Manager) CheckNetworkChange() bool {
 	m.mu.Lock()
+	if m.vless != nil {
+		m.mu.Unlock()
+		return m.checkXrayNetwork()
+	}
 	t := m.tunnel
 	rm := m.routeMgr
 	prev := m.phys
@@ -985,6 +1096,10 @@ func sanitizeIfaceName(name string) string {
 // переподключение уехало бы в ту же стену. Горутина завершается при отмене ctx
 // или если туннель уже отключён.
 func (m *Manager) StartWatchdog(ctx context.Context, onDead func(), onFatal func(reason string)) {
+	if m.VLESS() {
+		m.startXrayWatchdog(ctx, onDead)
+		return
+	}
 	go func() {
 		ticker := time.NewTicker(watchdog.PollInterval)
 		defer ticker.Stop()

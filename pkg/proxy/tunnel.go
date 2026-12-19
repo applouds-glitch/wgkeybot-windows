@@ -75,6 +75,12 @@ const (
 	// трей тут же спрашивает новый конфиг: бот мог перевести пользователя на
 	// другой сервер.
 	ReadyStatusServerSilent ReadyStatus = 14
+	// ReadyStatusLocalPortBusy — локальный порт WireGuard (#@wgt:LocalPort)
+	// занят другим приложением, скорее всего другим VPN-клиентом
+	// (startLocalPortBusy; Android 10e51a86). До VK и релеев дело не дошло:
+	// ни другой транспорт, ни резервный режим (он занимает тот же порт) не
+	// помогут. Не терминальный: приложение может порт отпустить.
+	ReadyStatusLocalPortBusy ReadyStatus = 15
 )
 
 // Config — параметры TURN-прокси + WireGuard для Windows-клиента.
@@ -493,6 +499,8 @@ func (b *bootState) status() ReadyStatus {
 		return ReadyStatusServerUnreachable
 	case startPeerSilent:
 		return ReadyStatusServerSilent
+	case startLocalPortBusy:
+		return ReadyStatusLocalPortBusy
 	default:
 		return ReadyStatusError
 	}

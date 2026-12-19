@@ -741,8 +741,8 @@ type dialOpts struct {
 // to the relays hang for seconds and then move (Android field log 19.09); the
 // head start races the others meanwhile. What ends it is pion's own schedule
 // (~7.8s), as on Android; dataPlaneHandshakeTimeout is only the backstop. A
-// var for the host tests that wait it out.
-var relayTCPAllocateTimeout = dataPlaneHandshakeTimeout
+// tunable for the host tests that wait it out.
+var relayTCPAllocateTimeout = newTunable(dataPlaneHandshakeTimeout)
 
 // dialAndAllocate dials one TURN server and performs the Allocate handshake,
 // measuring the Dial→Allocate latency — the network part only, not the time
@@ -921,7 +921,7 @@ func dialAndAllocate(ctx context.Context, s *stream, user, pass, addr string, cf
 	// relayHeadStart.
 	allocCtx, allocTimeout := ctx, allocateSilenceTimeout
 	if overTCP {
-		allocCtx, allocTimeout = session, relayTCPAllocateTimeout
+		allocCtx, allocTimeout = session, relayTCPAllocateTimeout.get()
 	}
 	allocStart := time.Now()
 	relay, err := allocateWithDeadline(allocCtx, allocTimeout, func() (net.PacketConn, error) {
@@ -1110,11 +1110,11 @@ func (s *stream) runSession(ctx context.Context, w winner, cfg WorkerGroupConfig
 				w.relay.Close()
 			case <-relayFlowGaveUp(w.raw):
 				turnLog("[STREAM %d] TCP flow to %s given up by the system: no progress for %v — reconnecting",
-					s.id, w.addr, relayTCPUserTimeout)
+					s.id, w.addr, relayTCPUserTimeout.get())
 				w.relay.Close()
 			case now := <-stuckCheck:
 				stuck := flow.stuckFor(now)
-				if stuck < relayTCPUserTimeout {
+				if stuck < relayTCPUserTimeout.get() {
 					continue
 				}
 				turnLog("[STREAM %d] TCP flow to %s has taken nothing for %v — given up, reconnecting",
@@ -1275,9 +1275,9 @@ func (s *stream) runSession(ctx context.Context, w winner, cfg WorkerGroupConfig
 	// one, so the cause is kept in the chain.
 	if flowTimedOut {
 		if err == nil {
-			return fmt.Errorf("%w: no progress for %v", errRelayFlowTimedOut, relayTCPUserTimeout)
+			return fmt.Errorf("%w: no progress for %v", errRelayFlowTimedOut, relayTCPUserTimeout.get())
 		}
-		return fmt.Errorf("%w: no progress for %v: %w", errRelayFlowTimedOut, relayTCPUserTimeout, err)
+		return fmt.Errorf("%w: no progress for %v: %w", errRelayFlowTimedOut, relayTCPUserTimeout.get(), err)
 	}
 	// And for a reader that stopped: the transport's own error is again only the
 	// relay we closed, or nil. The reader's error is a transport error and stays

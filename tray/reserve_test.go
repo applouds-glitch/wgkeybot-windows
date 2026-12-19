@@ -216,10 +216,15 @@ func TestReserveFailuresAreBookedAndCleared(t *testing.T) {
 	if a.settings.DNSOffer.UDP == nil {
 		t.Fatal("no handshake yet: nothing to clear")
 	}
-	a.noteHandshake(mgr, winbridge.TunnelStats{Connected: true, LastHandshake: time.Now(), ReserveMode: true})
+	// Switching connection modes creates a new manager. Book the reserve mode
+	// handshake on its own manager before switching back to the relay.
+	dnsManager := winbridge.NewManager(dns)
+	a.manager, a.cfg = dnsManager, dns
+	a.noteHandshake(dnsManager, winbridge.TunnelStats{Connected: true, LastHandshake: time.Now(), ReserveMode: true})
 	if a.settings.DNSOffer.UDP == nil {
 		t.Fatal("a handshake through the reserve mode says nothing about the relays")
 	}
+	a.manager, a.cfg = mgr, cfg
 	a.noteHandshake(mgr, winbridge.TunnelStats{Connected: true, LastHandshake: time.Now()})
 	if a.settings.DNSOffer.UDP != nil || a.settings.DNSOffer.TCP == nil {
 		t.Fatalf("after a handshake over UDP: %+v", a.settings.DNSOffer)

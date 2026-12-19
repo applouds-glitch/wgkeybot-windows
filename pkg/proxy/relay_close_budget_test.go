@@ -98,15 +98,14 @@ func (f *stallingFront) close() {
 // is what makes the writer block — the test feeds the stream until it does.
 func smallRelaySendBuffers(t *testing.T) {
 	t.Helper()
-	prev := dialRelayTCP
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	prev := dialRelayTCP.get()
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 		c, err := prev(ctx, d, addr)
 		if err == nil {
 			c.(*net.TCPConn).SetWriteBuffer(4096)
 		}
 		return c, err
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 }
 
 // The hang this budget exists for, end to end: a stream over TCP whose flow

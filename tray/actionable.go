@@ -35,6 +35,8 @@ func (a *App) explainConnectError(err error) {
 		return
 	}
 	switch {
+	case winbridge.VLESSWhitelistOnly(err):
+		a.offerWhitelists(err)
 	case winbridge.SuggestsRelayTCP(err):
 		if AskYesNo(title, err.Error()+"\n\nПереключить транспорт до релеев на TCP и подключиться снова?") {
 			a.doSetRelayTransport(winbridge.RelayTransportTCP)
@@ -63,7 +65,7 @@ func (a *App) refreshThenConnect() {
 		a.doConnect()
 	case refreshUnchanged:
 		log.Printf("[Tray] the config on the server is the same: not reconnecting")
-		ShowInfo("Обновление конфига", "На сервере тот же конфиг — новой ссылки пока нет. "+
+		ShowInfo("Обновление конфига", "На сервере тот же конфиг, новой ссылки пока нет. "+
 			"Попробуйте позже или напишите в поддержку в боте.")
 	}
 }
@@ -105,4 +107,22 @@ func openOrSay(url string) {
 		log.Printf("[Tray] open %s: %v", url, err)
 		ShowInfo("WgKeyBot", "Откройте в браузере: "+url)
 	}
+}
+
+// offerWhitelists — подключение по VLESS не прошло, а сеть пускает только
+// домашние сайты (проверка мимо туннеля, winbridge.VLESSWhitelistOnly):
+// предложить «Белые списки» и подключиться ими (Android
+// wgk_whitelist_offer_*, слово в слово).
+func (a *App) offerWhitelists(err error) {
+	log.Printf("[Tray] VLESS: the network lets only whitelisted sites through — offering Whitelists")
+	if !AskYesNo("Обычный VPN здесь не проходит",
+		"Похоже, эта сеть пропускает только сайты из белого списка. Подключиться через «Белые списки»?") {
+		return
+	}
+	a.mu.Lock()
+	a.settings.Protocol = winbridge.ProtocolWhitelists
+	winbridge.SaveSettings(a.settings)
+	a.mu.Unlock()
+	a.refreshVLESSMenu()
+	a.doConnect()
 }

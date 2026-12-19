@@ -19,6 +19,10 @@ var (
 	pGlobalUnlock    = kernel32dll.NewProc("GlobalUnlock")
 	pGlobalSize      = kernel32dll.NewProc("GlobalSize")
 	pMoveMemory      = kernel32dll.NewProc("RtlMoveMemory")
+	pEmptyClipboard  = user32dll.NewProc("EmptyClipboard")
+	pSetClipboard    = user32dll.NewProc("SetClipboardData")
+	pGlobalAlloc     = kernel32dll.NewProc("GlobalAlloc")
+	pGlobalFree      = kernel32dll.NewProc("GlobalFree")
 )
 
 const cfUnicodeText = 13
@@ -65,4 +69,38 @@ func importPrefill() string {
 		return ""
 	}
 	return connlink.Normalize(text)
+}
+
+// setClipboardText кладёт text в буфер обмена от имени окна owner (без
+// владельца EmptyClipboard оставляет буфер ничьим, и SetClipboardData
+// отказывает) и говорит, вышло ли.
+func setClipboardText(owner uintptr, text string) bool {
+	u, err := windows.UTF16FromString(text)
+	if err != nil {
+		return false
+	}
+	size := uintptr(len(u) * 2)
+	h, _, _ := pGlobalAlloc.Call(0x0002, size) // GMEM_MOVEABLE
+	if h == 0 {
+		return false
+	}
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 {
+		pGlobalFree.Call(h)
+		return false
+	}
+	pMoveMemory.Call(p, uintptr(unsafe.Pointer(&u[0])), size)
+	pGlobalUnlock.Call(h)
+	if ok, _, _ := pOpenClipboard.Call(owner); ok == 0 {
+		pGlobalFree.Call(h)
+		return false
+	}
+	defer pCloseClipboard.Call()
+	pEmptyClipboard.Call()
+	// Принятую память буфер забирает себе.
+	if r, _, _ := pSetClipboard.Call(cfUnicodeText, h); r == 0 {
+		pGlobalFree.Call(h)
+		return false
+	}
+	return true
 }

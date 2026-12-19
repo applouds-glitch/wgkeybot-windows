@@ -33,6 +33,12 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags="-s -w -H windowsgui -X github.com/wgkeybot/windows/tray.Version=ci" -o wgkeybot.exe .
+      - name: Vet
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: go vet ./...
 
   windows-tests:
     runs-on: windows-latest
@@ -45,13 +51,15 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Test native UI and portable packages
+      # winbridge: its unit tests (texts and classification of failures, the
+      # subscription URL) need neither admin nor an adapter.
+      - name: Test native UI, winbridge and portable packages
         env:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         shell: pwsh
         run: |
-          go test -json -timeout 8m ./tray ./assets ./pkg/... > test-results.jsonl
+          go test -json -timeout 8m ./tray ./assets ./winbridge ./pkg/... > test-results.jsonl
           $testExit = $LASTEXITCODE
           if ($testExit -ne 0) {
             $failures = Get-Content test-results.jsonl |

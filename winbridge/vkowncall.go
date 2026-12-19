@@ -145,7 +145,7 @@ func renewVKOwnCall(ctx context.Context, store VKOwnCallStore, cookie, userAgent
 // он не пустил). Не «обновите конфиг», как у ссылок конфига: ссылку заменит
 // следующее подключение. Маркер — тот же, что у мёртвого звонка
 // (TurnFatalError).
-var ErrOwnVKCallEnded = errors.New("Свой звонок VK завершён (CALL_UNAVAILABLE) — подключитесь снова: WgKeyBot заведёт новый")
+var ErrOwnVKCallEnded = errors.New("Свой звонок VK завершён (CALL_UNAVAILABLE). Подключитесь снова: WgKeyBot заведёт новый")
 
 // expertVKLinksOn — у ближайшего подключения свои ссылки режима эксперта.
 func expertVKLinksOn(s AppSettings) bool {

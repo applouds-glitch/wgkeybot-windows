@@ -18,13 +18,22 @@ import (
 // to wait for.
 func pinRelayConnectGap(t *testing.T, d time.Duration) {
 	t.Helper()
-	prev := relayConnectGap
-	relayConnectGap = func() time.Duration { return d }
+	prev := swapRelayConnectGap(func() time.Duration { return d })
 	resetRelayConnectPacing()
 	t.Cleanup(func() {
-		relayConnectGap = prev
+		swapRelayConnectGap(prev)
 		resetRelayConnectPacing()
 	})
+}
+
+// swapRelayConnectGap sets the gap under the pacing's lock, where the connects
+// read it (awaitRelayConnectSlot): a losing racer of an earlier test, which
+// nothing waits for (reapRace), may be at one still.
+func swapRelayConnectGap(gap func() time.Duration) (prev func() time.Duration) {
+	relayConnectPacing.Lock()
+	defer relayConnectPacing.Unlock()
+	prev, relayConnectGap = relayConnectGap, gap
+	return prev
 }
 
 // leaveTimes releases n callers for addr at the same instant and returns when
@@ -144,14 +153,13 @@ func TestWorkersReleasedTogetherConnectOverTCPOneAtATime(t *testing.T) {
 	var mu sync.Mutex
 	var connects []time.Duration
 	start := time.Now()
-	prev := dialRelayTCP
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	prev := dialRelayTCP.get()
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 		mu.Lock()
 		connects = append(connects, time.Since(start))
 		mu.Unlock()
 		return prev(ctx, d, addr)
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 
 	h := runWorkersAgainst(t, 123, 4, []string{relay.addr})
 	waitFor(t, "all four streams", 6*time.Second, func() bool { return h.ready() == 4 })

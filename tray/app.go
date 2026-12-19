@@ -29,6 +29,9 @@ type App struct {
 	manager *winbridge.Manager
 	cfg     *winbridge.TunnelConfig
 	cancel  context.CancelFunc
+	// liveCtx — контекст подключения a.manager: его отменяет cancel. Смена
+	// сервера VLESS (vless.go) идёт под ним, и «Отключить» её прерывает.
+	liveCtx context.Context
 	debug   bool
 
 	settings winbridge.AppSettings
@@ -54,8 +57,11 @@ type App struct {
 	relaySwitchMu sync.Mutex
 	// modeSwitchMu — по одной смене режима поднятого туннеля за раз
 	// (switchMode); liveMode — режим, в котором поднят a.manager.
-	modeSwitchMu  sync.Mutex
-	liveMode      winbridge.Mode
+	modeSwitchMu sync.Mutex
+	liveMode     winbridge.Mode
+	// liveVLESS — a.manager подключается или подключён по VLESS
+	// (winbridge/vless_tunnel.go): ему конфиг WireGuard и релеи ни к чему.
+	liveVLESS     bool
 	linkCheck     linkCheckState
 	exiting       atomic.Bool
 	actions       chan func()
@@ -92,7 +98,11 @@ type App struct {
 
 	stopBlink      func() // stops connecting blink animation, nil when not blinking
 	solvingCaptcha atomic.Bool
-	connecting     bool // true while doConnect is in progress, prevents double-connect
+	// switchingServer — идёт смена сервера VLESS (vless.go): по одной за раз.
+	switchingServer atomic.Bool
+	// vlessMenu — подменю «Способ подключения» и «Сервер» (vless_menu.go).
+	vlessMenu  vlessMenu
+	connecting bool // true while doConnect is in progress, prevents double-connect
 
 	// refreshing — идёт запрос конфига (ручной или фоновый); второй параллельный
 	// не запускается. nextAutoRefresh — unix-время, раньше которого фоновое
@@ -185,6 +195,7 @@ func (a *App) OnReady() {
 	a.mConnect = systray.AddMenuItem("Подключить", "Подключиться с сохранённым конфигом")
 	a.mDisconnect = systray.AddMenuItem("Отключить", "Остановить VPN туннель")
 	a.mDisconnect.Disable()
+	a.addVLESSMenu()
 	systray.AddSeparator()
 	a.mImport = systray.AddMenuItem("Импорт токена...", "Получить конфиг по токену")
 	a.mUpdate = systray.AddMenuItem("Обновить конфиг", "Перезагрузить конфиг по сохранённому токену")
@@ -212,7 +223,7 @@ func (a *App) OnReady() {
 	mRelay := systray.AddMenuItem("Транспорт до релеев", "Как туннель ходит до TURN-релеев VK")
 	a.mRelayUDP = mRelay.AddSubMenuItemCheckbox("UDP", "Обычно: так быстрее", false)
 	a.mRelayTCP = mRelay.AddSubMenuItemCheckbox("TCP (Ростелеком)",
-		"Если по UDP подключение не поднимается — например, на раздаче с мобильного Ростелекома", false)
+		"Если по UDP подключение не поднимается (например, на раздаче с мобильного Ростелекома)", false)
 	a.addConnectionModeMenu()
 	a.mExpert = systray.AddMenuItem("Режим эксперта...", "Свои MTU, DNS и ссылки VK поверх конфига бота")
 	systray.AddSeparator()
@@ -540,6 +551,9 @@ func (a *App) connect(automatic bool) {
 	mgr.SetMode(settings.Mode, settings.SocksPort)
 	// И свой звонок VK того, кто вошёл, — если своих ссылок режима эксперта нет.
 	mgr.UseVKOwnCall(vkOwnCalls{a}, settings)
+	// По VLESS, если есть подписка и не выбраны «Белые списки».
+	vlessPlan := winbridge.VLESSPlanOf(settings)
+	mgr.UseVLESS(vlessPlan)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	a.mu.Lock()
@@ -550,10 +564,12 @@ func (a *App) connect(automatic bool) {
 	}
 	a.manager = mgr
 	a.liveMode = settings.Mode
+	a.liveVLESS = vlessPlan != nil
 	a.cfg = cfg
 	a.expertActive = expertOn
 	a.activeConfigHash = a.settings.LastConfigHash
 	a.cancel = cancel
+	a.liveCtx = ctx
 	a.mu.Unlock()
 
 	a.setConnecting()
@@ -625,14 +641,16 @@ func (a *App) doWatchdogReconnect() {
 	// Шлюз ждём, только если он был: на аплинке без next-hop (SOCKS поверх
 	// PPPoE) его не будет никогда.
 	hadGateway := old.HadGateway()
-	a.noteWatchdogTearDown(old, cfg)
+	if !old.VLESS() {
+		a.noteWatchdogTearDown(old, cfg)
+	}
 
 	log.Printf("[Tray] Watchdog triggered reconnect")
 	a.teardown()
 
 	// Остаёмся в "connecting" состоянии — кнопка "Отключить" остаётся активной.
 	a.setConnecting()
-	go Notify("WgKeyBot", "Соединение потеряно — переподключение...", niifWarning)
+	go Notify("WgKeyBot", "Соединение потеряно, переподключение...", niifWarning)
 
 	// Паузы и ожидание сети прерываемы: waitCancel лежит в a.cancel, и
 	// doDisconnect отменяет его через teardown().
@@ -659,6 +677,9 @@ func (a *App) doWatchdogReconnect() {
 		mgr := winbridge.NewManager(attemptCfg)
 		mgr.SetMode(mode, socksPort)
 		mgr.UseVKOwnCall(vkOwnCalls{a}, settings)
+		// И способ — выбранный сейчас.
+		vlessPlan := winbridge.VLESSPlanOf(settings)
+		mgr.UseVLESS(vlessPlan)
 		ctx, cancel := context.WithCancel(context.Background())
 
 		a.mu.Lock()
@@ -670,8 +691,10 @@ func (a *App) doWatchdogReconnect() {
 		}
 		a.manager = mgr
 		a.liveMode = mode
+		a.liveVLESS = vlessPlan != nil
 		a.cfg = attemptCfg
 		a.cancel = cancel
+		a.liveCtx = ctx
 		a.mu.Unlock()
 
 		err := mgr.Connect(ctx)
@@ -721,8 +744,10 @@ func (a *App) doWatchdogReconnect() {
 			// «VK не отвечает» и «релеи не возят данные» не терминальные —
 			// попытки шли, — но и молча отключаться после них нельзя: пользователь
 			// должен знать, что дело в сети, и что TCP до релеев может помочь.
+			// Как и отказ VLESS: сервер молчит или подписки нет — молча
+			// отключаться нельзя.
 			if (terminal || winbridge.IsVKUnreachable(err) || winbridge.IsRelaysCarryNothing(err) ||
-				winbridge.IsReserveFailure(err)) && !stopped {
+				winbridge.IsReserveFailure(err) || winbridge.IsVLESSFailure(err) || winbridge.IsLocalPortBusy(err)) && !stopped {
 				go Notify("VPN", "Не удалось переподключиться: "+err.Error(), niifError)
 			}
 			return
@@ -828,7 +853,7 @@ func turnFatalMessage(reason string) string {
 	case winbridge.NeedsVKSignIn(err), winbridge.NeedsFreshConfig(err), winbridge.ServerCredsFailed(err):
 		return err.Error()
 	default:
-		return "не удалось восстановить соединение — попробуйте переподключиться позже или обновите конфиг"
+		return "не удалось восстановить соединение: попробуйте переподключиться позже или обновите конфиг"
 	}
 }
 
@@ -913,6 +938,13 @@ func (a *App) doImport() {
 	a.settings.AccessToken = fetched.AccessToken
 	// Ссылка или сервер без срока — прежний срок к новой сессии не относится.
 	a.settings.SubscriptionExpiresAt = fetched.SubscriptionExpiresAt
+	// Так же и подписка VLESS: ссылка с конфигом внутри её не несёт, и
+	// прежняя уходит до первого обновления конфига.
+	if a.settings.SetVLESSSubscriptionURL(fetched.VLESSSubscriptionURL) {
+		logVLESSSubscription(fetched.VLESSSubscriptionURL)
+		go a.reloadVLESSServers()
+	}
+	winbridge.FetchVLESSIfMissing(fetched.VLESSSubscriptionURL, "config from the API")
 	a.settings.LastConfigHash = hash
 	a.noteFetchedLocked()
 	winbridge.SaveSettings(a.settings)
@@ -928,8 +960,13 @@ func (a *App) doImport() {
 	go Notify("Импорт", "Настройки подключения получены", niifInfo)
 }
 
-// doUpdate — пункт меню «Обновить конфиг».
-func (a *App) doUpdate() { a.refreshConfig(true) }
+// doUpdate — пункт меню «Обновить конфиг». Подписку VLESS — тоже, тихо: её
+// неудача уходит в журнал, известный список остаётся (Android 2eca9dac,
+// iOS 37223b0).
+func (a *App) doUpdate() {
+	a.refreshConfig(true)
+	winbridge.RefreshVLESSSubscription(a.settingsSnapshot().VLESSSubscriptionURL(), "the refresh button")
+}
 
 // refreshConfig запрашивает конфиг у control plane по сохранённому
 // access_token. Ручной вызов (manual) применяет его сразу — с переподключением,
@@ -977,6 +1014,11 @@ func (a *App) refreshConfig(manual bool) refreshOutcome {
 	if fetched.SubscriptionExpiresAt != "" {
 		a.setSubscription(fetched.SubscriptionExpiresAt)
 	}
+	// Адрес подписки VLESS — тоже при любом ответе: каждый говорит о нём
+	// заново, и ответ без него адрес убирает. Копии подписки ещё нет —
+	// качается сейчас (Android 503ec9ab).
+	a.setVLESSSubscription(fetched.VLESSSubscriptionURL)
+	winbridge.FetchVLESSIfMissing(fetched.VLESSSubscriptionURL, "config from the API")
 	hash := winbridge.ConfigHash(data)
 	if hash == settings.LastConfigHash {
 		a.mu.Lock()
@@ -1047,12 +1089,36 @@ func (a *App) setSubscription(raw string) {
 	a.refreshMenuStatusLocked()
 }
 
+// setVLESSSubscription сохраняет адрес подписки VLESS (winbridge/vless.go) из
+// ответа API в settings.json, под DPAPI; "" — убирает.
+func (a *App) setVLESSSubscription(url string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settings.SetVLESSSubscriptionURL(url) {
+		winbridge.SaveSettings(a.settings)
+		logVLESSSubscription(url)
+		// Другая подписка — другой список (Android 2eca9dac).
+		go a.reloadVLESSServers()
+	}
+}
+
+// logVLESSSubscription отмечает в журнале, что адрес подписки VLESS сменился, —
+// без самого адреса: его путь называет пользователя.
+func logVLESSSubscription(url string) {
+	if url == "" {
+		log.Printf("[Tray] VLESS subscription: none in the API's answer")
+	} else {
+		log.Printf("[Tray] VLESS subscription: address from the API saved")
+	}
+}
+
 // applyToLiveTunnel переподключает поднятый туннель, если он работает не на
 // конфиге с хешем hash, и сообщает об этом пользователю (title, note). Возвращает
 // true, если переподключение было.
 func (a *App) applyToLiveTunnel(hash, title, note string) bool {
 	a.mu.Lock()
-	stale := a.manager != nil && a.activeConfigHash != hash
+	// Подключению по VLESS конфиг WireGuard ни к чему: рвать его незачем.
+	stale := a.manager != nil && !a.liveVLESS && a.activeConfigHash != hash
 	a.mu.Unlock()
 	if !stale {
 		return false
@@ -1231,7 +1297,7 @@ func buildTooltip(uptime time.Duration, st winbridge.TunnelStats, settings winbr
 	switch state := classifyLink(st, time.Now()); state {
 	case linkUp:
 	case linkRelaysSilent:
-		header = state.label() + " — ждём ответа"
+		header = state.label() + ", ждём ответа"
 	default:
 		header = state.label()
 	}
@@ -1240,6 +1306,10 @@ func buildTooltip(uptime time.Duration, st winbridge.TunnelStats, settings winbr
 		header += " · резервный режим"
 	}
 	line2 := "В сети: " + formatDuration(uptime)
+	if st.VLESS && st.VLESSServer != "" {
+		// Подсказка Windows — до 127 символов: имя сервера короче.
+		line2 = "VLESS: " + clipRunes(st.VLESSServer, 24) + " · " + line2
+	}
 	line3 := fmt.Sprintf("↓ %s  ↑ %s",
 		humanBytes(st.RxBytes), humanBytes(st.TxBytes))
 
@@ -1308,13 +1378,19 @@ func (a *App) setConnecting() {
 }
 
 func (a *App) setConnected(mgr *winbridge.Manager) bool {
+	server := mgr.VLESSServer()
+	defer func() { go a.refreshVLESSMenu() }()
 	a.mu.Lock()
 	if a.manager != mgr || a.exiting.Load() {
 		a.mu.Unlock()
 		return false
 	}
 	a.connectedAt = time.Now()
-	a.stats = winbridge.TunnelStats{Connected: true}
+	a.stats = winbridge.TunnelStats{Connected: true, VLESS: server != "", VLESSServer: server}
+	if server != "" {
+		// Проба через сервер только что прошла.
+		a.stats.LastHandshake = time.Now()
+	}
 	settings := a.settings
 	defer a.mu.Unlock()
 	a.cancelBlink()
@@ -1323,10 +1399,10 @@ func (a *App) setConnected(mgr *winbridge.Manager) bool {
 	if settings.Mode == winbridge.ModeSOCKS {
 		addr := fmt.Sprintf("127.0.0.1:%d", settings.SocksPort)
 		systray.SetTooltip("SOCKS прокси " + addr)
-		go Notify("SOCKS прокси", "Запущен на "+addr, niifInfo)
+		go Notify("SOCKS прокси", "Запущен на "+addr+vlessNote(server), niifInfo)
 	} else {
 		systray.SetTooltip("Защита включена")
-		go Notify("VPN", "Подключено", niifInfo)
+		go Notify("VPN", "Подключено"+vlessNote(server), niifInfo)
 	}
 	a.mConnect.Disable()
 	a.mDisconnect.Enable()
@@ -1347,6 +1423,15 @@ func (a *App) setDisconnected() {
 	a.mDisconnect.Disable()
 	a.refreshMenuStatusLocked()
 	go Notify("VPN", "Отключено", niifInfo)
+	go a.refreshVLESSMenu()
+}
+
+// vlessNote — к уведомлению о подключении по VLESS: на каком сервере.
+func vlessNote(server string) string {
+	if server == "" {
+		return ""
+	}
+	return " · VLESS, " + server
 }
 
 func (a *App) cancelBlink() {

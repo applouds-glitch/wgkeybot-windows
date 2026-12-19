@@ -20,6 +20,7 @@ const (
 	linkOtherDevice                   // конфиг, похоже, поднят ещё на одном устройстве
 	linkRelaysSilent                  // сеть есть, а релеи по ней молчат
 	linkRecovering                    // рукопожатие старше linkHandshakeStale
+	linkSwitching                     // VLESS: идёт смена сервера
 )
 
 // linkHandshakeStale — рукопожатие старше этого: связь с сервером потеряна, и
@@ -35,6 +36,12 @@ const linkWaitTroubled = 30 * time.Second
 // classifyLink — состояние поднятого подключения по его статистике.
 func classifyLink(st winbridge.TunnelStats, now time.Time) linkState {
 	switch {
+	case st.VLESS && st.VLESSSwitching:
+		return linkSwitching
+	case st.VLESS && st.LastHandshake.IsZero():
+		// У VLESS «рукопожатие» — работающий Xray (проба уже прошла): его нет
+		// — сторож сейчас переподключит.
+		return linkRecovering
 	case st.LastHandshake.IsZero():
 		return linkWaiting
 	case st.OnAnotherDevice():
@@ -59,6 +66,8 @@ func (s linkState) label() string {
 		return "Релеи не отвечают"
 	case linkRecovering:
 		return "Восстановление связи…"
+	case linkSwitching:
+		return "Смена сервера…"
 	}
 	return ""
 }

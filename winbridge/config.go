@@ -18,6 +18,7 @@ import (
 
 	"github.com/wgkeybot/windows/pkg/connlink"
 	"github.com/wgkeybot/windows/pkg/proxy"
+	"github.com/wgkeybot/windows/pkg/vless"
 )
 
 // defaultTURNMTU — MTU туннеля поверх TURN, когда конфиг его не называет; MTU из
@@ -242,7 +243,7 @@ var ErrUnauthorized = errors.New("сессия устарела, выполни�
 // жива, кончилась подписка. Отдельно от ErrUnauthorized: повторный импорт
 // токена тут не поможет, а совет сделать его уводил человека не туда. Бот
 // отвечает так и на /api/v1/config, и на /api/v1/init.
-var ErrSubscriptionExpired = errors.New("Подписка истекла. Продлите её в боте — после этого обновите конфиг.")
+var ErrSubscriptionExpired = errors.New("Подписка истекла. Продлите её в боте, после этого обновите конфиг.")
 
 // unauthorizedError разбирает тело ответа 401: истёкшая подписка — своя
 // ошибка, всё прочее — ErrUnauthorized.
@@ -373,6 +374,39 @@ type Fetched struct {
 	// SubscriptionExpiresAt — срок подписки, как его выдал сервер (RFC 3339,
 	// UTC; pkg/subscription); пусто, если сервер его не прислал.
 	SubscriptionExpiresAt string
+	// VLESSSubscriptionURL — адрес подписки VLESS пользователя
+	// (subscriptionURLOf), пусто — подписки нет.
+	VLESSSubscriptionURL string
+}
+
+// subscriptionURLOf — адрес подписки VLESS из ответа API, "" без него
+// (Android ApiClient.subscriptionUrlOf): бот присылает его как
+// subscription_page (2026-12-13: адрес живой подписки Bedolaga, один на все
+// устройства одного аккаунта Telegram; нет подписки — нет поля);
+// subscription_url, имя, которое приложение читало первым, берётся, когда он
+// есть. Всё, что не https-адрес, считается отсутствием.
+func subscriptionURLOf(fields ...looseString) string {
+	for _, f := range fields {
+		if v := strings.TrimSpace(string(f)); vless.IsSubscriptionURL(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+// looseString — строковое поле ответа API, которое необязательно: null,
+// число или объект на его месте читаются как "", а не роняют разбор всего
+// ответа — вместе с конфигом, ради которого он запрошен.
+type looseString string
+
+func (l *looseString) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*l = looseString(s)
+	} else {
+		*l = ""
+	}
+	return nil
 }
 
 // InitFromToken выполняет первичный импорт по одноразовому токену.
@@ -383,9 +417,11 @@ func InitFromToken(token string) (*Fetched, error) {
 		return nil, initError(err)
 	}
 	var result struct {
-		AccessToken string `json:"access_token"`
-		Config      string `json:"config"`
-		Expires     string `json:"subscription_expires_at"`
+		AccessToken string      `json:"access_token"`
+		Config      string      `json:"config"`
+		Expires     string      `json:"subscription_expires_at"`
+		SubURL      looseString `json:"subscription_url"`
+		SubPage     looseString `json:"subscription_page"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
@@ -397,7 +433,7 @@ func InitFromToken(token string) (*Fetched, error) {
 		return nil, fmt.Errorf("сервер вернул пустой config")
 	}
 	return &Fetched{Config: []byte(strings.TrimSpace(result.Config)), AccessToken: result.AccessToken,
-		SubscriptionExpiresAt: result.Expires}, nil
+		SubscriptionExpiresAt: result.Expires, VLESSSubscriptionURL: subscriptionURLOf(result.SubURL, result.SubPage)}, nil
 }
 
 // FetchConfig обновляет конфиг по сохранённому access_token.
@@ -407,8 +443,10 @@ func FetchConfig(accessToken string) (*Fetched, error) {
 		return nil, err
 	}
 	var result struct {
-		Config  string `json:"config"`
-		Expires string `json:"subscription_expires_at"`
+		Config  string      `json:"config"`
+		Expires string      `json:"subscription_expires_at"`
+		SubURL  looseString `json:"subscription_url"`
+		SubPage looseString `json:"subscription_page"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
@@ -417,7 +455,7 @@ func FetchConfig(accessToken string) (*Fetched, error) {
 		return nil, fmt.Errorf("сервер вернул пустой config")
 	}
 	return &Fetched{Config: []byte(strings.TrimSpace(result.Config)), AccessToken: accessToken,
-		SubscriptionExpiresAt: result.Expires}, nil
+		SubscriptionExpiresAt: result.Expires, VLESSSubscriptionURL: subscriptionURLOf(result.SubURL, result.SubPage)}, nil
 }
 
 // ConfigHash — SHA-256 конфига в hex. По нему tray решает, изменился ли

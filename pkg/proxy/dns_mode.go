@@ -39,8 +39,8 @@ const (
 	// to our server. Not terminal: another network may.
 	ReadyStatusDNSNoStream ReadyStatus = 12
 	// ReadyStatusDNSModeNotStarted: the reserve mode cannot start — the config
-	// does not offer it (no #@wgt:IPPort as IP:port, no WRAP key), the build
-	// has no gate, or WireGuard's port is taken. Terminal.
+	// does not offer it (no #@wgt:IPPort as IP:port, no WRAP key) or the build
+	// has no gate. Terminal. WireGuard's port taken is ReadyStatusLocalPortBusy.
 	ReadyStatusDNSModeNotStarted ReadyStatus = 13
 )
 
@@ -109,6 +109,9 @@ func (t *Tunnel) raiseDNSMode(ctx context.Context) int32 {
 		Transport:  "auto",
 		Resolvers:  t.cfg.SystemDNS,
 	}, dnsModeDialer)
+	if code == dnsStartListen {
+		return startLocalPortBusy
+	}
 	if code != dnsStartOK {
 		return startDNSModeNotStarted
 	}
@@ -155,6 +158,8 @@ func dnsModeReadyStatus(code int32) ReadyStatus {
 		return ReadyStatusDNSNoStream
 	case startDNSModeNotStarted:
 		return ReadyStatusDNSModeNotStarted
+	case startLocalPortBusy:
+		return ReadyStatusLocalPortBusy
 	}
 	return ReadyStatusError
 }

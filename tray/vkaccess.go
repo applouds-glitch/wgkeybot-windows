@@ -24,17 +24,17 @@ const (
 	// vkAccessAccountTitle — кнопка там, где отказ нашего сервера предлагает
 	// свой аккаунт.
 	vkAccessAccountTitle  = "Свой аккаунт VK"
-	vkAccessTeamsChosen   = "Доступ к звонкам VK — гостем VK Teams, без аккаунта"
+	vkAccessTeamsChosen   = "Доступ к звонкам VK: гостем VK Teams, без аккаунта"
 	vkAccessServerChosen  = "Доступ к звонкам VK будет выдавать наш сервер"
 	vkAccessMenuTeams     = "Гостем VK Teams (рекомендуется)"
-	vkAccessMenuTeamsTT   = "Аккаунт не нужен. Если так не выйдет — доступ через наш сервер."
+	vkAccessMenuTeamsTT   = "Аккаунт не нужен. Если так не выйдет, доступ пойдёт через наш сервер."
 	vkAccessMenuAccount   = "Только свой аккаунт VK"
 	vkAccessMenuAccountTT = "Доступ получает само устройство. Не используйте основной аккаунт: VK может его заморозить."
 	vkAccessMenuServer    = "Только через наш сервер"
 	vkAccessMenuServerTT  = "Аккаунт VK не нужен. Может не работать, когда наш сервер недоступен."
 	// vkAccessUseServer — кнопка там, где трей просит войти в VK: второй путь
 	// к звонкам, без аккаунта.
-	vkAccessUseServer = "Без аккаунта VK — через наш сервер"
+	vkAccessUseServer = "Без аккаунта VK, через наш сервер"
 )
 
 // askChoice показывает message с кнопками choices, по одной на строку, и
@@ -163,7 +163,7 @@ func (a *App) setVKAccess(choice winbridge.VKAccess) (changed, live bool) {
 // nextConnectNote — приписка к уведомлению о выборе при поднятом туннеле.
 func nextConnectNote(live bool) string {
 	if live {
-		return " — со следующего подключения"
+		return ", со следующего подключения"
 	}
 	return ""
 }
@@ -213,11 +213,11 @@ func (a *App) offerOwnVKAccount(title string, err error) {
 	a.signInToVK(true)
 }
 
-// connectThroughServer — «Без аккаунта VK — через наш сервер» там, где трей
+// connectThroughServer — «Без аккаунта VK, через наш сервер» там, где трей
 // просил войти в VK: выбор сохраняется, и подключение идёт снова, уже на
 // кредах нашего сервера.
 func (a *App) connectThroughServer() {
 	a.setVKAccess(winbridge.VKAccessServer)
-	go Notify(vkAccessTitle, vkAccessServerChosen+" — подключаемся", niifInfo)
+	go Notify(vkAccessTitle, vkAccessServerChosen+", подключаемся", niifInfo)
 	a.doConnect()
 }

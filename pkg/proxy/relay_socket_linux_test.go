@@ -20,8 +20,8 @@ import (
 // The limit has to be on the socket the TURN traffic is written through — and
 // the production one, not whatever a test left behind.
 func TestRelayTCPConnectionCarriesTheUserTimeout(t *testing.T) {
-	if relayTCPUserTimeout != 30*time.Second {
-		t.Fatalf("relayTCPUserTimeout is %v, want 30s: the reasoning beside it is for that number", relayTCPUserTimeout)
+	if relayTCPUserTimeout.get() != 30*time.Second {
+		t.Fatalf("relayTCPUserTimeout is %v, want 30s: the reasoning beside it is for that number", relayTCPUserTimeout.get())
 	}
 	ln := listenTCPRelay(t)
 	go func() {
@@ -51,8 +51,8 @@ func TestRelayTCPConnectionCarriesTheUserTimeout(t *testing.T) {
 	}); err != nil || optErr != nil {
 		t.Fatalf("getsockopt: %v / %v", err, optErr)
 	}
-	if got := time.Duration(ms) * time.Millisecond; got != relayTCPUserTimeout {
-		t.Fatalf("TCP_USER_TIMEOUT on the relay connection is %v, want %v", got, relayTCPUserTimeout)
+	if got := time.Duration(ms) * time.Millisecond; got != relayTCPUserTimeout.get() {
+		t.Fatalf("TCP_USER_TIMEOUT on the relay connection is %v, want %v", got, relayTCPUserTimeout.get())
 	}
 	if relayFlowGaveUp(conn) == nil {
 		t.Fatal("the relay connection does not report its flow being given up")

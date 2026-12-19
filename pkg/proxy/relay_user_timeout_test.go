@@ -18,9 +18,7 @@ import (
 // test can wait out.
 func shortRelayUserTimeout(t *testing.T, d time.Duration) {
 	t.Helper()
-	prev := relayTCPUserTimeout
-	relayTCPUserTimeout = d
-	t.Cleanup(func() { relayTCPUserTimeout = prev })
+	setTunable(t, relayTCPUserTimeout, d)
 }
 
 // The hole this closes, end to end. A flow hangs while the stream carries
@@ -170,17 +168,16 @@ func TestFlowGivenUpUnderThePionReaderEndsTheSessionAtOnce(t *testing.T) {
 	overTCP(t)
 
 	cue := make(chan struct{})
-	prev := dialRelayTCP
+	prev := dialRelayTCP.get()
 	first := true
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 		c, err := prev(ctx, d, addr)
 		if err != nil || !first {
 			return c, err
 		}
 		first = false
 		return &cuedTimeoutConn{Conn: c, cue: cue}, nil
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 
 	h := runWorkersAgainst(t, 121, 1, []string{relay.addr})
 	waitFor(t, "a stream over TCP", 5*time.Second, func() bool { return h.ready() == 1 })

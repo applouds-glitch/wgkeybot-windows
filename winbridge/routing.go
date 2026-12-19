@@ -44,6 +44,51 @@ type RouteManager struct {
 	owned     map[netip.Addr]struct{}
 	order     []netip.Addr            // owned в порядке добавления (для журнала и отката)
 	inTunnel  map[netip.Addr]struct{} // DNS-серверы туннеля: bypass к ним запрещён
+	// quiet — адреса, которых нет в журнале (AddQuietRoutes): DirectIp
+	// профиля маршрутизации VLESS — данные провайдера.
+	quiet map[netip.Addr]struct{}
+}
+
+// shown — ip для журнала: сам адрес или заглушка для тихого. Под r.mu.
+func (r *RouteManager) shown(ip netip.Addr) string {
+	if _, ok := r.quiet[ip]; ok {
+		return "<DirectIp>"
+	}
+	return ip.String()
+}
+
+// shownPrefix — /32 (/128) до ip для журнала. Под r.mu.
+func (r *RouteManager) shownPrefix(ip netip.Addr) string {
+	if _, ok := r.quiet[ip]; ok {
+		return "<DirectIp>"
+	}
+	return netip.PrefixFrom(ip, ip.BitLen()).String()
+}
+
+// AddQuietRoutes ставит host-маршруты через физический шлюз, как
+// AddTURNRoutes, но без адресов в журнале — только счёт: DirectIp профиля
+// маршрутизации VLESS (адреса провайдера). Возвращает, сколько адресов
+// получили маршрут или уже его имели, и сколько отказали.
+func (r *RouteManager) AddQuietRoutes(ips []string) (ok, failed int) {
+	for _, ipStr := range ips {
+		ip, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			failed++
+			continue
+		}
+		r.mu.Lock()
+		if r.quiet == nil {
+			r.quiet = map[netip.Addr]struct{}{}
+		}
+		r.quiet[ip.Unmap()] = struct{}{}
+		r.mu.Unlock()
+		if err := r.EnsureBypassRoute(ip.String()); err != nil {
+			failed++
+			continue
+		}
+		ok++
+	}
+	return ok, failed
 }
 
 // errTunnelDNS — отказ в bypass-маршруте к DNS-серверу туннеля. Резолвер прокси
@@ -106,16 +151,16 @@ func (r *RouteManager) EnsureBypassRoute(ipStr string) error {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return nil
 	}
-	if _, ok := r.inTunnel[ip]; ok {
-		return fmt.Errorf("%s %w", ip, errTunnelDNS)
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, ok := r.inTunnel[ip]; ok {
+		return fmt.Errorf("%s %w", r.shown(ip), errTunnelDNS)
+	}
 	if _, ok := r.owned[ip]; ok {
 		return nil
 	}
 	if ip.Is4() != r.physGW.Is4() {
-		routeLogf("[ROUTE] Skipping %s: address family differs from gateway %s", ip, r.physGW)
+		routeLogf("[ROUTE] Skipping %s: address family differs from gateway %s", r.shown(ip), r.physGW)
 		return nil
 	}
 	if err := r.addLocked(ip); err != nil {
@@ -134,11 +179,11 @@ func (r *RouteManager) addLocked(ip netip.Addr) error {
 	err := r.physLUID.AddRoute(dst, r.physGW, 0)
 	switch {
 	case err == nil:
-		routeLogf("[ROUTE] Added bypass route: %s via %s", dst, r.physGW)
+		routeLogf("[ROUTE] Added bypass route: %s via %s", r.shownPrefix(ip), r.physGW)
 	case errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS):
-		routeLogf("[ROUTE] Bypass route %s via %s already present — adopted", dst, r.physGW)
+		routeLogf("[ROUTE] Bypass route %s via %s already present — adopted", r.shownPrefix(ip), r.physGW)
 	default:
-		return fmt.Errorf("add route %s via %s: %w", dst, r.physGW, err)
+		return fmt.Errorf("add route %s via %s: %w", r.shownPrefix(ip), r.physGW, err)
 	}
 	return nil
 }
@@ -174,7 +219,7 @@ func (r *RouteManager) Refresh() bool {
 	for _, ip := range r.order {
 		dst := netip.PrefixFrom(ip, ip.BitLen())
 		if err := r.physLUID.DeleteRoute(dst, r.physGW); err != nil {
-			routeLogf("[ROUTE] Warning: cannot remove route for %s via old gateway: %v", ip, err)
+			routeLogf("[ROUTE] Warning: cannot remove route for %s via old gateway: %v", r.shown(ip), err)
 		}
 	}
 	r.physGW, r.physLUID, r.physIndex = gw, luid, ifIndex
@@ -210,7 +255,7 @@ func (r *RouteManager) Reassert() {
 			restored++
 		case errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS):
 		default:
-			routeLogf("[ROUTE] Warning: cannot re-add route for %s via %s: %v", ip, r.physGW, err)
+			routeLogf("[ROUTE] Warning: cannot re-add route for %s via %s: %v", r.shown(ip), r.physGW, err)
 		}
 	}
 	if restored > 0 {
@@ -225,13 +270,14 @@ func (r *RouteManager) Cleanup() {
 	for _, ip := range r.order {
 		dst := netip.PrefixFrom(ip, ip.BitLen())
 		if err := r.physLUID.DeleteRoute(dst, r.physGW); err != nil {
-			routeLogf("[ROUTE] Warning: cannot remove route for %s: %v", ip, err)
+			routeLogf("[ROUTE] Warning: cannot remove route for %s: %v", r.shown(ip), err)
 		} else {
-			routeLogf("[ROUTE] Removed bypass route: %s", dst)
+			routeLogf("[ROUTE] Removed bypass route: %s", r.shownPrefix(ip))
 		}
 	}
 	r.order = nil
 	r.owned = map[netip.Addr]struct{}{}
+	r.quiet = nil
 }
 
 // SetupInterface назначает IP-адреса и DNS wintun-интерфейсу через IP Helper API.

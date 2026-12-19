@@ -3,7 +3,9 @@
 package winbridge
 
 import (
+	"encoding/base64"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -73,4 +75,27 @@ func decryptDPAPI(ciphertext []byte) ([]byte, error) {
 	result := make([]byte, out.Size)
 	copy(result, unsafe.Slice(out.Data, out.Size))
 	return result, nil
+}
+
+// sealSecret — text для settings.json: base64(DPAPI(text)), как сессия VK и
+// ссылки режима эксперта.
+func sealSecret(text string) (string, error) {
+	raw, err := encryptDPAPI([]byte(text))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// openSecret — text из sealSecret.
+func openSecret(blob string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(blob)
+	if err != nil {
+		return "", err
+	}
+	text, err := decryptDPAPI(raw)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(text)), nil
 }

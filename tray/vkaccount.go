@@ -22,7 +22,7 @@ import (
 // Пункт меню: что он сделает, тем и назван.
 const (
 	vkMenuSignIn      = "Войти в аккаунт VK..."
-	vkMenuSignInHint  = "VK закрыл анонимный доступ к звонкам: для подключения нужен аккаунт VK — свой или один из наших, через наш сервер"
+	vkMenuSignInHint  = "VK закрыл анонимный доступ к звонкам: для подключения нужен аккаунт VK: свой или один из наших, через наш сервер"
 	vkMenuSignOut     = "Выйти из аккаунта VK"
 	vkMenuSignOutHint = "Вход в VK выполнен"
 )
@@ -119,7 +119,7 @@ func (a *App) signInToVK(connectAfter bool) {
 	go winbridge.EnsureVKOwnCall(context.Background(), vkOwnCalls{a}, cookie, userAgent)
 
 	if connectAfter {
-		go Notify("WgKeyBot", "Вход в VK выполнен — подключаемся", niifInfo)
+		go Notify("WgKeyBot", "Вход в VK выполнен, подключаемся", niifInfo)
 		a.doConnect()
 		return
 	}

@@ -50,7 +50,7 @@ type reserveState struct {
 func (a *App) addConnectionModeMenu() {
 	r := &a.reserve
 	r.mParent = systray.AddMenuItem(reserveMenuTitle,
-		connmode.StandardName+" — через релеи VK; "+connmode.DNSName+" — через DNS, без VK")
+		connmode.StandardName+": через релеи VK; "+connmode.DNSName+": через DNS, без VK")
 	r.mStandard = r.mParent.AddSubMenuItemCheckbox(connmode.StandardName, connmode.StandardDesc, true)
 	r.mDNS = r.mParent.AddSubMenuItemCheckbox(connmode.DNSName, connmode.DNSDesc, false)
 	go func() {
@@ -196,8 +196,15 @@ func (a *App) bookRelaysFailure(overTCP bool, network string) {
 // noteHandshake: первое рукопожатие подключения mgr через релеи — его
 // транспорт здесь прошёл, и его провал, если был, — история (Android
 // DnsOffer.noteSuccess).
+//
+// Первое рукопожатие WireGuard — и повод скачать подписку VLESS без копии:
+// запрос идёт через туннель, мимо белого списка (Android 503ec9ab).
 func (a *App) noteHandshake(mgr *winbridge.Manager, st winbridge.TunnelStats) {
-	if st.LastHandshake.IsZero() || st.ReserveMode || a.reserve.handshakeOf.Swap(mgr) == mgr {
+	if st.LastHandshake.IsZero() || st.VLESS || a.reserve.handshakeOf.Swap(mgr) == mgr {
+		return
+	}
+	winbridge.FetchVLESSIfMissing(a.settingsSnapshot().VLESSSubscriptionURL(), "WireGuard connected")
+	if st.ReserveMode {
 		return
 	}
 	a.mu.Lock()

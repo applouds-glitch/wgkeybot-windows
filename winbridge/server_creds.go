@@ -25,7 +25,7 @@ import (
 //
 // Креды нашего сервера переживают перезапуск приложения: сервер выдаёт
 // устройству немного кредов в сутки, и каждый перезапуск тратил бы один. Они
-// лежат в папке приложения под DPAPI (serverCredsStore), под ключом сессии
+// лежат в папке приложения под DPAPI (ServerCredsStore), под ключом сессии
 // приложения — креды другой сессии не читаются (pkg/proxy
 // server_creds_store.go). Там же креды гостей VK Teams, под ключом своего
 // режима: перезапуск не регистрирует нового гостя. Креды аккаунта VK — только
@@ -124,18 +124,19 @@ func ServerCredsRefused(err error) bool { return errors.Is(err, errServerCredsRe
 // serverCredsFileName — файл кредов нашего сервера в папке приложения.
 const serverCredsFileName = "server_creds.dpapi"
 
-// serverCredsStore — креды нашего сервера на диске под DPAPI
-// (proxy.ServerCredsStore). Содержимое — дело pkg/proxy; здесь только
-// шифрование и файл. Не зашифровалось — не пишется: открытым текстом креды на
-// диск не ложатся.
-type serverCredsStore struct{ path string }
-
-// ServerCredsStore — хранилище кредов нашего сервера в папке приложения.
+// ServerCredsStore — хранилище кредов нашего сервера в папке приложения
+// (proxy.ServerCredsStore): файл под DPAPI. Содержимое — дело pkg/proxy;
+// здесь только шифрование и файл.
 func ServerCredsStore() proxy.ServerCredsStore {
-	return serverCredsStore{path: filepath.Join(DefaultConfigDir(), serverCredsFileName)}
+	return dpapiFile{path: filepath.Join(DefaultConfigDir(), serverCredsFileName)}
 }
 
-func (s serverCredsStore) Load() ([]byte, error) {
+// dpapiFile — файл в папке приложения, зашифрованный DPAPI: креды нашего
+// сервера, копия подписки VLESS, случайный идентификатор устройства. Не
+// зашифровалось — не пишется: открытым текстом такое на диск не ложится.
+type dpapiFile struct{ path string }
+
+func (s dpapiFile) Load() ([]byte, error) {
 	blob, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(blob) == 0) {
 		return nil, nil
@@ -148,7 +149,7 @@ func (s serverCredsStore) Load() ([]byte, error) {
 
 // Save пишет через временный файл и переименование: оборванная запись не
 // оставляет полфайла. nil удаляет файл.
-func (s serverCredsStore) Save(data []byte) error {
+func (s dpapiFile) Save(data []byte) error {
 	if len(data) == 0 {
 		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -163,7 +164,7 @@ func (s serverCredsStore) Save(data []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, serverCredsFileName+".*.tmp")
+	tmp, err := os.CreateTemp(dir, filepath.Base(s.path)+".*.tmp")
 	if err != nil {
 		return err
 	}

@@ -193,3 +193,13 @@ const startServerUnreachable int32 = -11
 // startServerUnreachable, and -12, -13 are the reserve mode's (dns_mode.go):
 // here it is -14, as on iOS.
 const startPeerSilent int32 = -14
+
+// startLocalPortBusy: WireGuard's local port (#@wgt:LocalPort, 127.0.0.1:0 —
+// any free one — without it) could not be bound, so the start never reached
+// VK. Another app holds it, most likely another VK-TURN client of the same
+// lineage whose proxy keeps the port after its VPN went away. The start
+// returned the plain -1 before, which says nothing: the tray could not tell
+// the user what to close. Android 10e51a86 calls it -12, which here is the
+// reserve mode's (dns_mode.go), as -14 is startPeerSilent: here it is -15. The
+// reserve mode's transport, which binds the same port, answers it too.
+const startLocalPortBusy int32 = -15

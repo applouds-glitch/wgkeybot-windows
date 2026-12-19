@@ -59,9 +59,9 @@ const relayTCPConnectTimeout = 6 * time.Second
 
 // dialRelayTCP is the seam tests replace to make a relay's connect hang: a
 // blackholed SYN cannot be staged on loopback.
-var dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+var dialRelayTCP = newTunable(func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", addr)
-}
+})
 
 // connectRelayTCP connects to a relay and returns the connection all TURN
 // traffic to it is written through.
@@ -83,7 +83,7 @@ func connectRelayTCP(ctx context.Context, d *net.Dialer, addr string) (net.Conn,
 		}
 		return nil
 	}
-	c, err := dialRelayTCP(ctx, d, addr)
+	c, err := dialRelayTCP.get()(ctx, d, addr)
 	if err != nil {
 		if errnoIn(err, relayRefusedErrnos) {
 			// The relay's RST: heard, if not welcome (relay_silence.go).
@@ -95,7 +95,7 @@ func connectRelayTCP(ctx context.Context, d *net.Dialer, addr string) (net.Conn,
 	noteRelayHeard()
 	// After the connect, so the SYN keeps its own, shorter limit above.
 	if tc, ok := c.(*net.TCPConn); ok {
-		if err := setTCPUserTimeout(tc, relayTCPUserTimeout); err != nil {
+		if err := setTCPUserTimeout(tc, relayTCPUserTimeout.get()); err != nil {
 			userTimeoutRefused.Do(func() {
 				turnLog("[NETWORK] TCP retransmission limit refused (%v) — a hung flow to a relay is left to the system's default", err)
 			})
@@ -155,8 +155,8 @@ var maxSegmentRefused sync.Once
 // while a redial takes a second or a few. It also lands before
 // dispatchStaleAfter: the stream is replaced rather than parked.
 //
-// A var for the host tests, which cannot wait 30s.
-var relayTCPUserTimeout = 30 * time.Second
+// A tunable for the host tests, which cannot wait 30s.
+var relayTCPUserTimeout = newTunable(30 * time.Second)
 
 var userTimeoutRefused sync.Once
 

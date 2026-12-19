@@ -100,8 +100,8 @@ func benchUseUDP() bool { return !benchOverTCP.Load() }
 func hangConnectsTo(t *testing.T, addr string) *atomic.Int64 {
 	t.Helper()
 	var timeout atomic.Int64
-	prev := dialRelayTCP
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, to string) (net.Conn, error) {
+	prev := dialRelayTCP.get()
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, to string) (net.Conn, error) {
 		timeout.Store(int64(d.Timeout))
 		if to != addr {
 			return prev(ctx, d, to)
@@ -112,8 +112,7 @@ func hangConnectsTo(t *testing.T, addr string) *atomic.Int64 {
 		case <-time.After(d.Timeout):
 			return nil, errors.New("i/o timeout")
 		}
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 	return &timeout
 }
 
@@ -199,9 +198,7 @@ func silentTCPRelay(ln *countingListener) {
 // end, where it is held against the relay that stayed silent while another
 // answered.
 func TestSilentTCPAllocateIsRacedAfterTheHeadStart(t *testing.T) {
-	prev := relayTCPAllocateTimeout
-	relayTCPAllocateTimeout = 2 * relayHeadStart
-	t.Cleanup(func() { relayTCPAllocateTimeout = prev })
+	setTunable(t, relayTCPAllocateTimeout, 2*relayHeadStart)
 	first, second := twoTCPRelayListeners(t)
 	silentTCPRelay(first)
 	silent := first.Addr().String()
@@ -217,7 +214,7 @@ func TestSilentTCPAllocateIsRacedAfterTheHeadStart(t *testing.T) {
 	if got := h.streams[0].serverAddr; got != live.addr {
 		t.Fatalf("session runs on %s, want the answering relay %s", got, live.addr)
 	}
-	waitFor(t, "the silent relay's strike", relayTCPAllocateTimeout+2*time.Second, func() bool {
+	waitFor(t, "the silent relay's strike", relayTCPAllocateTimeout.get()+2*time.Second, func() bool {
 		serverHealthState.Lock()
 		defer serverHealthState.Unlock()
 		e := serverHealthState.byAddr[silent]
@@ -230,9 +227,7 @@ func TestSilentTCPAllocateIsRacedAfterTheHeadStart(t *testing.T) {
 // relay that connected after the race had fanned out started no clock of it
 // (Codex review of the Windows port, 2026-10-23).
 func TestATCPAllocateGivesItsSlotUpPastTheHeadStart(t *testing.T) {
-	prev := relayTCPAllocateTimeout
-	relayTCPAllocateTimeout = 3 * relayHeadStart
-	t.Cleanup(func() { relayTCPAllocateTimeout = prev })
+	setTunable(t, relayTCPAllocateTimeout, 3*relayHeadStart)
 	hole := listenTCPRelay(t)
 	silentTCPRelay(hole)
 	slots := allocSlotsFor(hole.Addr().String())
@@ -425,16 +420,15 @@ func TestRelayTCPConnectionSplitsItsFirstWrite(t *testing.T) {
 		}
 	}()
 	var sock *passRecordingConn
-	prev := dialRelayTCP
-	dialRelayTCP = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	prev := dialRelayTCP.get()
+	setTunable(t, dialRelayTCP, func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
 		c, err := prev(ctx, d, addr)
 		if err != nil {
 			return nil, err
 		}
 		sock = &passRecordingConn{Conn: c}
 		return sock, nil
-	}
-	t.Cleanup(func() { dialRelayTCP = prev })
+	})
 
 	conn, err := connectRelayTCP(context.Background(), &net.Dialer{}, ln.Addr().String())
 	if err != nil {

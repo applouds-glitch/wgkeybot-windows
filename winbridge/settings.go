@@ -86,6 +86,20 @@ type AppSettings struct {
 	// VK Teams, когда вопрос при запуске ничего другого не предлагал, не
 	// читается, и подключение идёт гостем.
 	VKAccess VKAccess `json:"vk_access_after_teams,omitempty"`
+	// VLESSSubscription — адрес подписки VLESS пользователя (vless.go,
+	// pkg/vless): base64(DPAPI(https-адреса)), пусто — подписки нет, и VLESS не
+	// предлагается. Приходит с каждым ответом API (subscription_url или
+	// subscription_page) и с каждым же заменяется или убирается. Секрет: путь
+	// называет пользователя.
+	VLESSSubscription string `json:"vless_subscription_dpapi,omitempty"`
+	// Protocol — способ подключения, выбранный в трее (vless.go): пусто —
+	// по умолчанию, то есть VLESS, когда есть подписка (Android
+	// VlessRules.chosenOrDefault); пишется, только когда выбирают.
+	Protocol Protocol `json:"protocol,omitempty"`
+	// VLESSServer — сервер VLESS, выбранный в трее, по подписи
+	// (vless.ServerLabel: имя из подписки или «Сервер N»), а не по номеру:
+	// провайдер может переставить список. Пусто — первый. Не секрет.
+	VLESSServer string `json:"vless_server,omitempty"`
 }
 
 // normalize проставляет дефолты для отсутствующих/некорректных полей.
@@ -103,6 +117,9 @@ func (s *AppSettings) normalize() {
 		s.VKAccess = VKAccessUnset
 	}
 	s.ConnectionMode = connmode.Parse(string(s.ConnectionMode))
+	if !s.Protocol.valid() {
+		s.Protocol = ProtocolDefault
+	}
 }
 
 // storedSettings — settings.json как он лежит на диске: AppSettings и токен

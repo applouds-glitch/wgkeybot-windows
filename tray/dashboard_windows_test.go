@@ -53,6 +53,14 @@ func TestDashboardConfigAndTraffic(t *testing.T) {
 		t.Fatalf("a config up on another device: status %q, hint %q", s.status, s.hint)
 	}
 	a.stats.PeerConflict = 0
+	if strings.Contains(s.configNote, "DNS") {
+		t.Errorf("a DNS leak told of with the filters in place: %q", s.configNote)
+	}
+	a.stats.Unfiltered = true
+	if s := a.dashboardSnapshot(); !strings.Contains(s.configNote, "DNS идёт и мимо VPN") {
+		t.Errorf("Windows refused the DNS filters, and the window does not say so: %q", s.configNote)
+	}
+	a.stats.Unfiltered = false
 	a.settings.SubscriptionExpiresAt = time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
 	if s := a.dashboardSnapshot(); !strings.Contains(s.config, "Подписка до ") {
 		t.Errorf("subscription date missing: %q", s.config)
@@ -112,6 +120,48 @@ func TestDashboardBusyAndMissingConfig(t *testing.T) {
 	a.refreshing.Store(true)
 	if s := a.dashboardSnapshot(); s.canConnect || !s.refreshing {
 		t.Fatal(s)
+	}
+}
+
+// The window's one main button: what can be done with the connection now.
+func TestDashboardAction(t *testing.T) {
+	a := &App{}
+	if s := a.dashboardSnapshot(); s.action != actionImport || s.hint != noConfigHint {
+		t.Fatalf("no config: %+v", s)
+	}
+	a.savedConfig = &winbridge.TunnelConfig{}
+	if s := a.dashboardSnapshot(); s.action != actionConnect || s.actionLabel != "Подключить" || s.hint == noConfigHint {
+		t.Fatalf("idle: %+v", s)
+	}
+	a.refreshing.Store(true)
+	if s := a.dashboardSnapshot(); s.action != actionNone {
+		t.Fatalf("a refresh under way: %+v", s)
+	}
+	a.refreshing.Store(false)
+	a.connecting = true
+	if s := a.dashboardSnapshot(); s.action != actionNone {
+		t.Fatalf("connecting, nothing to cancel yet: %+v", s)
+	}
+	a.cancel = func() {}
+	if s := a.dashboardSnapshot(); s.action != actionCancel {
+		t.Fatalf("connecting: %+v", s)
+	}
+	a.connecting = false
+	if s := a.dashboardSnapshot(); s.action != actionCancel || s.status != "Переподключение…" {
+		t.Fatalf("waiting to reconnect: %+v", s)
+	}
+	a.manager = winbridge.NewManager(a.savedConfig)
+	if s := a.dashboardSnapshot(); s.action != actionDisconnect {
+		t.Fatalf("up: %+v", s)
+	}
+	a.disconnecting = true
+	if s := a.dashboardSnapshot(); s.action != actionNone || s.actionLabel != "Отключение…" {
+		t.Fatalf("disconnecting: %+v", s)
+	}
+	a.disconnecting, a.manager, a.cancel = false, nil, nil
+	a.settings.Mode, a.settings.SocksPort = winbridge.ModeSOCKS, 2080
+	if s := a.dashboardSnapshot(); s.socksAddr != "127.0.0.1:2080" {
+		t.Fatalf("SOCKS address: %q", s.socksAddr)
 	}
 }
 

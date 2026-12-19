@@ -38,7 +38,7 @@ var ErrVKSignInCancelled = errors.New("вход в VK отменён")
 // ErrNoWebView2 — окно входа не открылось: нет Microsoft Edge WebView2 Runtime
 // (или go-webview2 изменилась так, что куки не достать). Системный браузер,
 // как у капчи, здесь не замена: из него куки сессии не взять.
-var ErrNoWebView2 = errors.New("для входа в VK нужен Microsoft Edge WebView2 Runtime — установите его и попробуйте снова")
+var ErrNoWebView2 = errors.New("для входа в VK нужен Microsoft Edge WebView2 Runtime: установите его и попробуйте снова")
 
 // WebView2DownloadURL — страница загрузки WebView2 Runtime.
 const WebView2DownloadURL = "https://developer.microsoft.com/microsoft-edge/webview2/"
@@ -140,7 +140,7 @@ func showVKLoginWindow(ctx context.Context, dataDir string) (header, userAgent s
 		AutoFocus: true,
 		DataPath:  dataDir,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "WgKeyBot — вход в VK (пароль остаётся на странице VK)",
+			Title:  "WgKeyBot: вход в VK (пароль остаётся на странице VK)",
 			Width:  vkLoginWinW,
 			Height: vkLoginWinH,
 			Center: true,
